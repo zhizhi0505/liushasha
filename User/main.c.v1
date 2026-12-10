@@ -1,0 +1,84 @@
+/**
+ * 蜂鸣器提示音：两短一长，循环三次；上电后先静默 1 秒
+ * 硬件：STM32F103VE，蜂鸣器接 PA8（高电平响，有源蜂鸣器）
+ * 软件：STM32F10x 标准外设库 + Keil MDK (uVision5)
+ */
+
+#include "stm32f10x.h"
+
+#define BEEP_PORT     GPIOA
+#define BEEP_CLK      RCC_APB2Periph_GPIOA
+#define BEEP_PIN      GPIO_Pin_8
+
+#define BEEP_ON()     GPIO_SetBits(BEEP_PORT, BEEP_PIN)
+#define BEEP_OFF()    GPIO_ResetBits(BEEP_PORT, BEEP_PIN)
+
+#define POWER_ON_SILENCE_MS  1000U   /* 上电后先静默 1 秒 */
+#define BEEP_SHORT_MS        200U    /* 短响 200ms */
+#define BEEP_LONG_MS         800U    /* 长响 800ms */
+#define BEEP_GAP_MS          200U    /* 每次响声之间停 200ms */
+#define BEEP_ROUND_GAP_MS    1000U   /* 每轮之间停 1 秒 */
+#define BEEP_ROUNDS          3U      /* 两短一长循环 3 次 */
+
+/* 毫秒延时：用 SysTick 计数，跟主频无关（SystemCoreClock 由 SystemInit 设置好） */
+static void Delay_ms(uint32_t ms)
+{
+    while (ms > 0U)
+    {
+        uint32_t n = (ms > 100U) ? 100U : ms;    /* 分段，防止 LOAD 溢出 */
+
+        SysTick->LOAD = (uint32_t)(SystemCoreClock / 1000U) * n - 1U;
+        SysTick->VAL  = 0U;
+        SysTick->CTRL = SysTick_CTRL_ENABLE_Msk | SysTick_CTRL_CLKSOURCE_Msk;
+
+        while ((SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk) == 0U)
+        {
+        }
+
+        SysTick->CTRL = 0U;
+        ms -= n;
+    }
+}
+
+/* 响 on_ms 毫秒，然后停 BEEP_GAP_MS 毫秒 */
+static void Beep(uint32_t on_ms)
+{
+    BEEP_ON();
+    Delay_ms(on_ms);
+    BEEP_OFF();
+    Delay_ms(BEEP_GAP_MS);
+}
+
+int main(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+    uint8_t round;
+
+    RCC_APB2PeriphClockCmd(BEEP_CLK, ENABLE);
+
+    GPIO_InitStructure.GPIO_Pin   = BEEP_PIN;
+    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(BEEP_PORT, &GPIO_InitStructure);
+
+    BEEP_OFF();                            /* 上电先不响 */
+
+    Delay_ms(POWER_ON_SILENCE_MS);         /* 静默 1 秒 */
+
+    for (round = 0U; round < BEEP_ROUNDS; round++)
+    {
+        Beep(BEEP_SHORT_MS);               /* 第一短 */
+        Beep(BEEP_SHORT_MS);               /* 第二短 */
+        Beep(BEEP_LONG_MS);                /* 一长 */
+
+        if (round < (BEEP_ROUNDS - 1U))
+        {
+            Delay_ms(BEEP_ROUND_GAP_MS);   /* 轮与轮之间停 1 秒 */
+        }
+    }
+
+    BEEP_OFF();                            /* 三次响完保持静默 */
+    while (1)
+    {
+    }
+}
