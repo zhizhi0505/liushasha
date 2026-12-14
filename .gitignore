@@ -3,8 +3,8 @@ Output/
 Listing/
 
 # Keil project files
+# *.uvprojx 不再忽略：工程文件是打开/编译项目所必需的，必须入库
 *.uvopt
-*.uvprojx
 *.uvgui.*
 *.uvproj.saved_uv4
 *.bak
