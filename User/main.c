@@ -28,7 +28,7 @@
 #define DEMO_SOS          3
 #define DEMO_BEEP_TIM     4
 #define DEMO_KB_BEEP_TIM  5   /* 本次新增：复位常响常亮 / K1灭LED / K2间断响 */
-#define DEMO_USART_ECHO   6   /* 追加示例6：USART1 115200 中断回显（task06 实验） */
+#define DEMO_USART_ECHO   6   /* 示例6：USART1 串口命令控制 红灯/蜂鸣器（调试助手发1/2/3/4） */
 
 #ifndef DEMO_SELECT
 #define DEMO_SELECT     DEMO_USART_ECHO   /* <== 在这里选择要运行的示例 */
@@ -297,15 +297,20 @@ int main(void)
 
 
 /*======================================================================*
- * 示例 6（追加）：USART1 RXNE 中断回显  —— task06-usart-echo
+ * 示例 6：USART1 串口命令控制 红灯 / 蜂鸣器  —— task06-usart-control
  *
- *   硬件：野火指南者 STM32F103ZE，USART1 = PA9(TX) / PA10(RX)
+ *   硬件：野火指南者 STM32F103，USART1 = PA9(TX) / PA10(RX)
  *   参数：115200 - 8 - N - 1，APB2=72MHz，BRR=0x0271
- *   功能：
- *     1. 上电复位后通过串口发送一次三行 banner（只发一次，不循环）；
- *     2. PC 发任意字符，MCU 在 RXNE 中断中原样回显；
- *     3. KEY1(PA0) 翻转 RGB LED 亮/灭；
- *     4. KEY2(PC13) 翻转蜂鸣器响/停（保留 task05 功能）。
+ *
+ *   功能（在野火多功能调试助手中发送单个字符）：
+ *     发送 '1' -> 只有 RGB 红灯点亮（绿灯、蓝灯熄灭，蜂鸣器关闭）
+ *     发送 '2' -> RGB 红灯熄灭（LED 全灭）
+ *     发送 '3' -> 蜂鸣器响
+ *     发送 '4' -> 蜂鸣器不响
+ *     其它字符 -> 原样回显，不改变 LED / 蜂鸣器状态
+ *
+ *   实现：USART1 RXNE 接收中断中解析收到的字符并直接执行相应 GPIO 动作，
+ *         同时把收到的字符回显到串口，便于在调试助手窗口中观察反馈。
  *
  *   注意：PA9/PA10 在 GPIOA->CRH 中的配置位 ——
  *         PA9 对应 bits[7:4]，PA10 对应 bits[8:11]。
@@ -355,47 +360,55 @@ static void USART1_Init_115200(void)
 
 int main(void)
 {
-    uint8_t led_on = 0u;
-    uint8_t beep_on = 0u;
-
     LED_GPIO_Config();
     BEEP_GPIO_Config();
-    KEY_GPIO_Config();
 
-    LED_RGB(1, 1, 1);       /* RGB 全亮 */
-    BEEP_ALL_OFF();         /* 蜂鸣器关 */
+    /* 上电初始状态：LED 全灭、蜂鸣器不响 */
+    LED_RGB(0, 0, 0);
+    BEEP_ALL_OFF();
 
     /* 串口初始化 + 上电只发一次的 banner */
     USART1_Init_115200();
-    USART1_SendString("\r\n=== Task06 USART1 RXNE interrupt echo ===\r\n");
-    USART1_SendString("Baud 115200 8-N-1. Type a char, MCU echoes it back.\r\n");
-    USART1_SendString("KEY1 toggles LED, KEY2 toggles BEEP (task05 kept).\r\n");
+    USART1_SendString("\r\n=== USART1 command control (115200 8-N-1) ===\r\n");
+    USART1_SendString("Send '1': Red LED ON, BEEP OFF\r\n");
+    USART1_SendString("Send '2': Red LED OFF\r\n");
+    USART1_SendString("Send '3': Beeper ON\r\n");
+    USART1_SendString("Send '4': Beeper OFF\r\n");
 
+    /* 所有控制均在 USART1 接收中断中完成，主循环空转 */
     while (1)
     {
-        if (KEY1_PressEvent())          /* KEY1：翻转 LED 亮/灭 */
-        {
-            led_on = (uint8_t)!led_on;
-            LED_RGB(led_on, led_on, led_on);
-        }
-
-        if (KEY2_PressEvent())          /* KEY2：翻转蜂鸣器响/停 */
-        {
-            beep_on = (uint8_t)!beep_on;
-            if (beep_on) { BEEP_ALL_ON(); }
-            else         { BEEP_ALL_OFF(); }
-        }
     }
 }
 
-/* USART1 接收中断：读 DR 清 RXNE，原样写回 DR 完成回显 */
+/* USART1 接收中断：读 DR 清 RXNE，按字符控制红灯 / 蜂鸣器并回显 */
 void USART1_IRQHandler(void)
 {
     uint16_t ch;
     if (USART1->SR & USART_SR_RXNE)
     {
         ch = (uint16_t)(USART1->DR & (uint16_t)0x00FF);  /* 读 DR 自动清 RXNE */
-        USART1->DR = ch;                                  /* 回显收到的字符 */
+
+        switch (ch)
+        {
+            case '1':
+                LED_RGB(1, 0, 0);   /* 红灯亮，绿/蓝灭 */
+                BEEP_ALL_OFF();     /* 关闭蜂鸣器：确保只有红灯亮 */
+                break;
+            case '2':
+                LED_RGB(0, 0, 0);   /* 红灯灭（LED 全灭） */
+                break;
+            case '3':
+                BEEP_ALL_ON();      /* 蜂鸣器响 */
+                break;
+            case '4':
+                BEEP_ALL_OFF();     /* 蜂鸣器不响 */
+                break;
+            default:
+                break;              /* 其它字符不改变状态 */
+        }
+
+        USART1->DR = ch;            /* 回显收到的字符 */
     }
 }
 
