@@ -7,6 +7,8 @@
   *   DEMO_SOS          原 sos.c   —— 摩尔斯 SOS 求救蜂鸣
   *   DEMO_BEEP_TIM     原 main.c  —— TIM2 1ms 中断驱动的间断蜂鸣
   *   DEMO_KB_BEEP_TIM  【新增示例5】复位常响常亮 / K1灭LED / K2间断响(定时器)
+  *   DEMO_USART_ECHO   示例6 —— USART1 115200 串口命令控制 红灯/蜂鸣器
+  *   DEMO_DHT11_USART  【新增示例7】DHT11 温湿度 -> USART1 每2秒打印到串口助手
   *
   * 用法：修改下面的 DEMO_SELECT 宏，只重新编译 main.c 即可切换示例。
   *      本文件同一时刻只编译一个 main()，不会产生多重定义。
@@ -21,6 +23,7 @@
 #include "bsp_key.h"
 #include "bsp_tim.h"
 #include "bsp_delay.h"
+#include "bsp_dht11.h"
 
 /*---------------------- 示例选择：改这一行即可切换 ----------------------*/
 #define DEMO_KEY          1
@@ -29,16 +32,18 @@
 #define DEMO_BEEP_TIM     4
 #define DEMO_KB_BEEP_TIM  5   /* 本次新增：复位常响常亮 / K1灭LED / K2间断响 */
 #define DEMO_USART_ECHO   6   /* 示例6：USART1 串口命令控制 红灯/蜂鸣器（调试助手发1/2/3/4） */
+#define DEMO_DHT11_USART  7   /* 新增示例7：DHT11 温湿度经 USART1 打印到串口助手 */
 
 #ifndef DEMO_SELECT
-#define DEMO_SELECT     DEMO_USART_ECHO   /* <== 在这里选择要运行的示例 */
+#define DEMO_SELECT     DEMO_DHT11_USART   /* <== 在这里选择要运行的示例 */
 #endif
 /*----------------------------------------------------------------------*/
 
 #if (DEMO_SELECT != DEMO_KEY) && (DEMO_SELECT != DEMO_RGB) && \
     (DEMO_SELECT != DEMO_SOS) && (DEMO_SELECT != DEMO_BEEP_TIM) && \
-    (DEMO_SELECT != DEMO_KB_BEEP_TIM) && (DEMO_SELECT != DEMO_USART_ECHO)
-#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO 之一"
+    (DEMO_SELECT != DEMO_KB_BEEP_TIM) && (DEMO_SELECT != DEMO_USART_ECHO) && \
+    (DEMO_SELECT != DEMO_DHT11_USART)
+#error "DEMO_SELECT 必须是 DEMO_KEY / DEMO_RGB / DEMO_SOS / DEMO_BEEP_TIM / DEMO_KB_BEEP_TIM / DEMO_USART_ECHO / DEMO_DHT11_USART 之一"
 #endif
 
 
@@ -413,3 +418,128 @@ void USART1_IRQHandler(void)
 }
 
 #endif /* DEMO_USART_ECHO */
+
+
+/*======================================================================*
+ * 示例 7（新增）：DHT11 温湿度 -> USART1 打印到串口助手
+ *
+ *   硬件：野火指南者 STM32F103，DHT11 数据线接 PE6（JP4 的 E6，可在 bsp_dht11.h 改）
+ *         USART1 = PA9(TX) / PA10(RX)，115200 - 8 - N - 1
+ *   功能：
+ *     1. 上电后等待 2s 让 DHT11 稳定（说明书要求初始化期 >= 2s）；
+ *     2. 每 2s 读取一次温湿度，通过串口打印到野火多功能调试助手；
+ *     3. 校验失败或无响应时打印错误信息，不输出错误数值。
+ *
+ *   注意：DHT11 两次通信间隔必须 >= 2s；读到的是上一次采样值，
+ *         按说明书建议连续读 2 次取最新值，本示例已采用该做法。
+ *======================================================================*/
+#if (DEMO_SELECT == DEMO_DHT11_USART)
+
+/* 查询方式发送一个字符（阻塞等待 TXE 置位） */
+static void USART1_SendChar(uint16_t ch)
+{
+    while (!(USART1->SR & USART_SR_TXE)) { }
+    USART1->DR = ch;
+}
+
+/* 发送字符串 */
+static void USART1_SendString(const char *str)
+{
+    while (*str)
+    {
+        USART1_SendChar((uint16_t)*str++);
+    }
+}
+
+/* 发送一个无符号整数（0~999），用于打印温湿度数值 */
+static void USART1_SendNumber(uint16_t num)
+{
+    char buf[4];
+    uint8_t i = 0u;
+
+    if (num == 0u)
+    {
+        USART1_SendChar('0');
+        return;
+    }
+    while (num > 0u)
+    {
+        buf[i++] = (char)('0' + (num % 10u));
+        num /= 10u;
+    }
+    while (i > 0u)
+    {
+        USART1_SendChar((uint16_t)buf[--i]);
+    }
+}
+
+/* USART1 初始化：PA9=TX / PA10=RX, 115200-8N1 */
+static void USART1_Init_115200(void)
+{
+    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_AFIOEN | RCC_APB2ENR_USART1EN;
+
+    GPIOA->CRH &= ~((uint32_t)0xFF << 4);
+    GPIOA->CRH |=  ((uint32_t)0x4B << 4);   /* PA9=0xB(TX), PA10=0x4(RX) */
+
+    USART1->BRR = (uint16_t)0x0271;         /* 72MHz / 115200 */
+
+    USART1->CR1 = (uint16_t)(USART_CR1_UE | USART_CR1_TE | USART_CR1_RE);
+}
+
+/* 打印一次温湿度结果 */
+static void DHT11_Print(const DHT11_Data_TypeDef *dht)
+{
+    USART1_SendString("Humidity: ");
+    USART1_SendNumber(dht->humi_int);
+    USART1_SendChar('.');
+    USART1_SendNumber(dht->humi_dec);
+    USART1_SendString(" %RH, Temperature: ");
+    if (dht->temp_neg)
+    {
+        USART1_SendChar('-');
+    }
+    USART1_SendNumber(dht->temp_int);
+    USART1_SendChar('.');
+    USART1_SendNumber(dht->temp_dec);
+    USART1_SendString(" C\r\n");
+}
+
+int main(void)
+{
+    DHT11_Data_TypeDef dht;
+    uint8_t ret;
+
+    /* 串口初始化 + 上电只发一次的 banner */
+    USART1_Init_115200();
+    USART1_SendString("\r\n=== DHT11 Temperature & Humidity (USART1 115200) ===\r\n");
+    USART1_SendString("Read every 2s. DHT11 DATA = PE6.\r\n");
+
+    /* DHT11 初始化，上电等待 2s 越过传感器初始化期 */
+    DHT11_GPIO_Config();
+    Delay_ms(2000);
+
+    while (1)
+    {
+        /* 连续读 2 次：第 1 次唤醒/触发采集，取第 2 次为当前值 */
+        ret = DHT11_ReadData(&dht);
+        Delay_ms(2000);
+        ret = DHT11_ReadData(&dht);
+
+        if (ret == DHT11_OK)
+        {
+            DHT11_Print(&dht);
+        }
+        else if (ret == DHT11_ERR_CHECKSUM)
+        {
+            USART1_SendString("DHT11 checksum error, data discarded.\r\n");
+        }
+        else
+        {
+            USART1_SendString("DHT11 no response, check wiring.\r\n");
+        }
+
+        /* 两次通信间隔 >= 2s（上面已延时 2s），继续循环 */
+    }
+}
+
+#endif /* DEMO_DHT11_USART */

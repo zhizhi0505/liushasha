@@ -502,6 +502,11 @@
               <FileType>1</FileType>
               <FilePath>..\..\User\bsp_delay.c</FilePath>
             </File>
+            <File>
+              <FileName>bsp_dht11.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\User\bsp_dht11.c</FilePath>
+            </File>
           </Files>
         </Group>
       </Groups>
