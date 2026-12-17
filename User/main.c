@@ -1,4 +1,508 @@
 /******************************************************************************
+  * @file     main.c  ——  双模式合并版（裸机示例  +  FreeRTOS 五任务）
+  *
+  * 本文件用顶部的 BUILD_FREERTOS 宏在「两套完整程序」之间切换：
+  *
+  *   BUILD_FREERTOS = 0  -> 原裸机版：示例1~7（DEMO_SELECT 选哪一个），原代码完整保留
+  *   BUILD_FREERTOS = 1  -> FreeRTOS 五任务版：按键/串口/七色灯/蜂鸣器/DHT11 并发
+  *
+  * 两套代码各自是完整的 main() 程序，通过 #if/#else 隔开，任何时刻只编译其中一套，
+  * 不会产生 main() 重复定义。切换只需改 BUILD_FREERTOS 一个宏，重新编译即可。
+  *
+  * 注意：BUILD_FREERTOS=1 需要工程已包含 FreeRTOS/ 源码、FreeRTOSConfig.h，
+  *       且 stm32f10x_it.c 已移除 SVC/PendSV/SysTick 三个空中断函数。
+  ******************************************************************************/
+
+#ifndef BUILD_FREERTOS
+#define BUILD_FREERTOS      1       /* <== 0=裸机示例1~7, 1=FreeRTOS五任务版 */
+#endif
+
+#if (BUILD_FREERTOS == 1)
+/*##############################################################################
+  #                                                                            #
+  #  模式一：FreeRTOS 五任务版（按键/串口/七色灯/蜂鸣器/DHT11 并发）           #
+  #                                                                            #
+  ##############################################################################*/
+
+/*============================================================================*\
+ * main.c —— FreeRTOS 五功能综合演示（野火指南者 STM32F103ZE）
+ *
+ * 五个独立任务并发运行，由 FreeRTOS V10.5.1 调度：
+ *   1) Task_LED    : RGB 七色灯循环；被手动命令打断后 5 秒自动恢复循环
+ *   2) Task_BEEP   : 蜂鸣器响应（关 / 常响 / 间断响 三种模式）
+ *   3) Task_DHT11  : 每 2s 采集温湿度并打印；收到请求时下一个周期立即采
+ *   4) Task_KEY    : 按键扫描  K1=红灯亮5s  K2=蜂鸣器开/关切换
+ *   5) Task_UART   : 串口命令解析（RXNE中断→队列→任务）
+ *
+ * 全局共享状态一律在 taskENTER_CRITICAL/EXIT_CRITICAL 中访问；
+ * 串口输出用互斥量 g_uart_mutex 保护，避免多任务打印交错。
+ *
+ * 串口命令（115200-8-N-1，单字符）：
+ *   '1' 红灯亮(手动,5s后恢复七色循环)   '2' 红灯灭(全灭,5s后恢复)
+ *   '3' 蜂鸣器响   '4' 蜂鸣器不响   '5' 蜂鸣器间断响(响300/停700)
+ *   'd' 立即读一次 DHT11 并打印        'a' 立即恢复七色循环
+ *   K1(PA0)=红灯亮5s   K2(PC13)=蜂鸣器开/关切换
+ *
+ * 备份：原7个裸机示例=main_examples_backup.c；三任务基础版=main_freertos_basic_backup.c
+\*============================================================================*/
+#include "stm32f10x.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#include "semphr.h"
+#include "bsp_led.h"
+#include "bsp_beep.h"
+#include "bsp_key.h"
+#include "bsp_dht11.h"
+
+/*==================== 全局共享状态（临界区保护） ====================*/
+#define LED_MODE_AUTO     0u          /* 七色循环 */
+#define LED_MODE_MANUAL   1u          /* 手动指定颜色 */
+#define MANUAL_HOLD_MS    5000u       /* 手动优先保持时间 */
+
+static volatile uint8_t g_led_mode = LED_MODE_AUTO;
+static volatile uint8_t g_led_r = 0u, g_led_g = 0u, g_led_b = 0u; /* 手动颜色 */
+static volatile TickType_t g_manual_start = 0u;   /* 进入手动模式的起始 tick */
+
+#define BEEP_MODE_OFF     0u
+#define BEEP_MODE_ON      1u
+#define BEEP_MODE_BLINK   2u
+static volatile uint8_t g_beep_mode = BEEP_MODE_OFF;
+
+static volatile uint8_t g_dht_req = 0u;           /* DHT11 立即读取请求 */
+
+static QueueHandle_t g_uart_queue = NULL;         /* 串口接收字节队列 */
+static SemaphoreHandle_t g_uart_mutex = NULL;     /* 串口输出互斥量 */
+
+/*==================== 断言失败处理（安全版） ====================*/
+/* 用裸寄存器打印断言位置，不关中断、不进入死循环，避免整机冻结。
+   正常情况下不会被调用；一旦打印出来说明配置有误，按提示排查。 */
+void vAssertFailed(const char *file, int line)
+{
+    const char *p;
+    (void)file;                       /* 文件名为节省篇幅不打印，只打印行号 */
+
+    /* 裸发字符串，不依赖队列/互斥量/调度器 */
+    p = "\r\n[ASSERT FAIL line ";
+    while (*p) { while (!(USART1->SR & USART_SR_TXE)) { } USART1->DR = (uint16_t)*p++; }
+
+    if (line == 0)
+    {
+        while (!(USART1->SR & USART_SR_TXE)) { } USART1->DR = (uint16_t)'0';
+    }
+    while (line > 0)
+    {
+        while (!(USART1->SR & USART_SR_TXE)) { }
+        USART1->DR = (uint16_t)('0' + (line % 10));
+        line /= 10;
+    }
+
+    p = "]\r\n";
+    while (*p) { while (!(USART1->SR & USART_SR_TXE)) { } USART1->DR = (uint16_t)*p++; }
+}
+
+/*==================== 串口底层 ====================*/
+static void USART1_Init_115200(void)
+{
+    /* PA9=TX(复用推挽), PA10=RX(浮空输入), 115200-8N1, 使能RXNE中断 */
+    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_AFIOEN | RCC_APB2ENR_USART1EN;
+    GPIOA->CRH &= ~((uint32_t)0xFF << 4);
+    GPIOA->CRH |=  ((uint32_t)0x4B << 4);
+    USART1->BRR = (uint16_t)0x0271;
+    USART1->CR1 = (uint16_t)(USART_CR1_UE | USART_CR1_TE |
+                             USART_CR1_RE | USART_CR1_RXNEIE);
+
+    /* NVIC：USART1 抢占优先级 6（> configMAX_SYSCALL=5，ISR中可调用FreeRTOS API） */
+    {
+        NVIC_InitTypeDef nvic;
+        nvic.NVIC_IRQChannel                   = USART1_IRQn;
+        nvic.NVIC_IRQChannelPreemptionPriority = 6;
+        nvic.NVIC_IRQChannelSubPriority        = 0;
+        nvic.NVIC_IRQChannelCmd                = ENABLE;
+        NVIC_Init(&nvic);
+    }
+}
+
+/* 裸发一个字符（调用者须已持有 g_uart_mutex） */
+static void UART_PutChar(char ch)
+{
+    while (!(USART1->SR & USART_SR_TXE)) { }
+    USART1->DR = (uint16_t)ch;
+}
+
+/* 裸发无符号整数（调用者须已持有 g_uart_mutex） */
+static void UART_PutNumber_Unsafe(uint32_t num)
+{
+    char buf[12];
+    uint8_t i = 0u;
+    if (num == 0u) { UART_PutChar('0'); return; }
+    while (num > 0u)
+    {
+        buf[i++] = (char)('0' + (num % 10u));
+        num /= 10u;
+    }
+    while (i > 0u)
+    {
+        UART_PutChar(buf[--i]);
+    }
+}
+
+/* 线程安全打印字符串 */
+static void UART_Print(const char *s)
+{
+    xSemaphoreTake(g_uart_mutex, portMAX_DELAY);
+    while (*s)
+    {
+        UART_PutChar(*s++);
+    }
+    xSemaphoreGive(g_uart_mutex);
+}
+
+/* 线程安全打印一行温湿度（整行一次原子输出） */
+static void UART_PrintDHT(const DHT11_Data_TypeDef *d)
+{
+    xSemaphoreTake(g_uart_mutex, portMAX_DELAY);
+    UART_PutChar('\r'); UART_PutChar('\n');
+    UART_PutChar('H'); UART_PutChar('u'); UART_PutChar('m'); UART_PutChar('i');
+    UART_PutChar('d'); UART_PutChar('i'); UART_PutChar('t'); UART_PutChar('y');
+    UART_PutChar(':'); UART_PutChar(' ');
+    UART_PutNumber_Unsafe(d->humi_int); UART_PutChar('.');
+    UART_PutNumber_Unsafe(d->humi_dec);
+    UART_PutChar(' '); UART_PutChar('%'); UART_PutChar('R'); UART_PutChar('H');
+    UART_PutChar(','); UART_PutChar(' ');
+    UART_PutChar('T'); UART_PutChar('e'); UART_PutChar('m'); UART_PutChar('p');
+    UART_PutChar(':'); UART_PutChar(' ');
+    if (d->temp_neg) { UART_PutChar('-'); }
+    UART_PutNumber_Unsafe(d->temp_int); UART_PutChar('.');
+    UART_PutNumber_Unsafe(d->temp_dec);
+    UART_PutChar(' '); UART_PutChar('C');
+    UART_PutChar('\r'); UART_PutChar('\n');
+    xSemaphoreGive(g_uart_mutex);
+}
+
+/*==================== 工具：设置 LED 手动模式 ====================*/
+static void LED_SetManual(uint8_t r, uint8_t gch, uint8_t b)
+{
+    taskENTER_CRITICAL();
+    g_led_mode     = LED_MODE_MANUAL;
+    g_led_r = r; g_led_g = gch; g_led_b = b;
+    g_manual_start = xTaskGetTickCount();
+    taskEXIT_CRITICAL();
+}
+
+static void LED_ResumeAuto(void)
+{
+    taskENTER_CRITICAL();
+    g_led_mode = LED_MODE_AUTO;
+    taskEXIT_CRITICAL();
+}
+
+/*==================== 任务 1：LED 七色循环 + 手动优先 ====================*/
+static void Task_LED(void *arg)
+{
+    /* 七色序列：红 绿 蓝 黄 品红 青 白 */
+    static const uint8_t colors[7][3] = {
+        {1,0,0}, {0,1,0}, {0,0,1}, {1,1,0},
+        {1,0,1}, {0,1,1}, {1,1,1}
+    };
+    uint8_t idx = 0u;
+    uint8_t mode, r, gch, b;
+    TickType_t start;
+
+    (void)arg;
+    while (1)
+    {
+        /* 读取当前模式快照（临界区内拷贝，缩短关中断时间） */
+        taskENTER_CRITICAL();
+        mode  = g_led_mode;
+        r     = g_led_r;
+        gch   = g_led_g;
+        b     = g_led_b;
+        start = g_manual_start;
+        taskEXIT_CRITICAL();
+
+        if (mode == LED_MODE_MANUAL)
+        {
+            /* 利用无符号差值判断 5s 是否到期（天然处理 tick 回绕） */
+            if ((TickType_t)(xTaskGetTickCount() - start) < pdMS_TO_TICKS(MANUAL_HOLD_MS))
+            {
+                LED_RGB(r, gch, b);                 /* 保持手动颜色 */
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
+            else
+            {
+                LED_ResumeAuto();                   /* 到期自动恢复七色循环 */
+                mode = LED_MODE_AUTO;
+            }
+        }
+
+        /* 自动模式：七色循环，每 600ms 换一色，期间可被手动打断 */
+        LED_RGB(colors[idx][0], colors[idx][1], colors[idx][2]);
+        idx = (uint8_t)((idx + 1u) % 7u);
+        vTaskDelay(pdMS_TO_TICKS(600));
+    }
+}
+
+/*==================== 任务 2：蜂鸣器响应 ====================*/
+static void Task_BEEP(void *arg)
+{
+    uint8_t mode;
+    (void)arg;
+    while (1)
+    {
+        taskENTER_CRITICAL();
+        mode = g_beep_mode;
+        taskEXIT_CRITICAL();
+
+        switch (mode)
+        {
+            case BEEP_MODE_ON:
+                BEEP_ALL_ON();
+                vTaskDelay(pdMS_TO_TICKS(100));
+                break;
+            case BEEP_MODE_BLINK:
+                BEEP_ALL_ON();
+                vTaskDelay(pdMS_TO_TICKS(300));
+                BEEP_ALL_OFF();
+                vTaskDelay(pdMS_TO_TICKS(700));
+                break;
+            case BEEP_MODE_OFF:
+            default:
+                BEEP_ALL_OFF();
+                vTaskDelay(pdMS_TO_TICKS(100));
+                break;
+        }
+    }
+}
+
+/*==================== 任务 3：DHT11 周期采集 + 立即读取 ====================*/
+static void Task_DHT11(void *arg)
+{
+    DHT11_Data_TypeDef d;
+    uint8_t ret;
+    uint8_t req;
+
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(2000));     /* 上电等 2s 越过传感器初始化期 */
+
+    while (1)
+    {
+        /* 处理上一次循环期间收到的立即读取请求（周期本身已保证>=2s间隔） */
+        taskENTER_CRITICAL();
+        req = g_dht_req;
+        g_dht_req = 0u;
+        taskEXIT_CRITICAL();
+        (void)req;   /* 本任务每周期都读，req 仅作为提示，保留接口 */
+
+        ret = DHT11_ReadData(&d);
+
+        if (ret == DHT11_OK)
+        {
+            UART_PrintDHT(&d);
+        }
+        else if (ret == DHT11_ERR_CHECKSUM)
+        {
+            UART_Print("DHT11 checksum error.\r\n");
+        }
+        else
+        {
+            UART_Print("DHT11 no response, check wiring.\r\n");
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(2000));   /* 采集周期 2s */
+    }
+}
+
+/*==================== 任务 4：按键扫描 ====================*/
+static void Task_KEY(void *arg)
+{
+    (void)arg;
+    while (1)
+    {
+        if (KEY1_PressEvent())
+        {
+            LED_SetManual(1, 0, 0);     /* K1：红灯亮 5s */
+            UART_Print("[KEY1] Red LED ON for 5s.\r\n");
+        }
+        if (KEY2_PressEvent())
+        {
+            uint8_t newmode;
+            taskENTER_CRITICAL();
+            newmode = (g_beep_mode == BEEP_MODE_OFF) ? BEEP_MODE_ON : BEEP_MODE_OFF;
+            g_beep_mode = newmode;
+            taskEXIT_CRITICAL();
+            if (newmode == BEEP_MODE_ON)
+            {
+                UART_Print("[KEY2] Beeper ON.\r\n");
+            }
+            else
+            {
+                UART_Print("[KEY2] Beeper OFF.\r\n");
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));   /* 20ms 扫描周期，兼顾按键消抖 */
+    }
+}
+
+/*==================== 任务 5：串口命令解析 ====================*/
+static void Task_UART(void *arg)
+{
+    uint8_t ch;
+    (void)arg;
+    while (1)
+    {
+        if (xQueueReceive(g_uart_queue, &ch, portMAX_DELAY) == pdTRUE)
+        {
+            switch (ch)
+            {
+                case '1':
+                    LED_SetManual(1, 0, 0);
+                    UART_Print("CMD: Red LED ON (auto resume in 5s)\r\n");
+                    break;
+                case '2':
+                    LED_SetManual(0, 0, 0);
+                    UART_Print("CMD: LED all OFF (auto resume in 5s)\r\n");
+                    break;
+                case '3':
+                    taskENTER_CRITICAL();
+                    g_beep_mode = BEEP_MODE_ON;
+                    taskEXIT_CRITICAL();
+                    UART_Print("CMD: Beeper ON\r\n");
+                    break;
+                case '4':
+                    taskENTER_CRITICAL();
+                    g_beep_mode = BEEP_MODE_OFF;
+                    taskEXIT_CRITICAL();
+                    UART_Print("CMD: Beeper OFF\r\n");
+                    break;
+                case '5':
+                    taskENTER_CRITICAL();
+                    g_beep_mode = BEEP_MODE_BLINK;
+                    taskEXIT_CRITICAL();
+                    UART_Print("CMD: Beeper blink\r\n");
+                    break;
+                case 'd':
+                case 'D':
+                    taskENTER_CRITICAL();
+                    g_dht_req = 1u;
+                    taskEXIT_CRITICAL();
+                    UART_Print("CMD: DHT11 read requested\r\n");
+                    break;
+                case 'a':
+                case 'A':
+                    LED_ResumeAuto();
+                    UART_Print("CMD: Resume 7-color cycle\r\n");
+                    break;
+                default:
+                    break;               /* 忽略其它字符 */
+            }
+        }
+    }
+}
+
+/*==================== USART1 接收中断：回显 + 蜂鸣器即时驱动 + 字节入队 ====================*/
+void USART1_IRQHandler(void)
+{
+    uint8_t ch;
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    if (USART1->SR & USART_SR_RXNE)
+    {
+        ch = (uint8_t)(USART1->DR & (uint8_t)0xFF);  /* 读 DR 清 RXNE */
+
+        /* 1) 裸回显：用寄存器直接把收到的字符发回去，不依赖队列/互斥量/调度器。
+           作用：发任意命令都能立刻在窗口看到这个字符，用来确认"命令确实进了单片机"。 */
+        while (!(USART1->SR & USART_SR_TXE)) { }
+        USART1->DR = (uint16_t)ch;
+
+        /* 2) 蜂鸣器命令在中断里直接驱动（复刻裸机已验证的逻辑）。
+           发 3/4/5 立即响/停/间断，不依赖 Task_BEEP 轮询；
+           uint8_t 单字节赋值本身是原子的，直接同步模式状态给 BEEP 任务。 */
+        switch (ch)
+        {
+            case '3':
+                g_beep_mode = BEEP_MODE_ON;
+                BEEP_ALL_ON();
+                break;
+            case '4':
+                g_beep_mode = BEEP_MODE_OFF;
+                BEEP_ALL_OFF();
+                break;
+            case '5':
+                g_beep_mode = BEEP_MODE_BLINK;
+                BEEP_ALL_ON();
+                break;
+            default:
+                break;
+        }
+
+        /* 3) 仍然把字节送入队列，Task_UART 照常解析并打印文字提示、处理 LED 命令 */
+        if (g_uart_queue != NULL)
+        {
+            xQueueSendFromISR(g_uart_queue, &ch, &xHigherPriorityTaskWoken);
+        }
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+}
+
+/*==================== main ====================*/
+int main(void)
+{
+    /* 关键：NVIC 优先级分组设为 Group_4 —— 4 位全部作抢占优先级（0~15）。
+       FreeRTOS 要求所有优先级位都是抢占优先级。若不设置，复位默认 Group_0
+       （全子优先级），串口 IRQ 设的抢占优先级 6 会失效、实际变成 0，
+       高于 configMAX_SYSCALL，导致 xQueueSendFromISR 断言失败后关中断死循环，
+       整机冻结 —— 表现就是发串口命令后灯停在随机颜色、不再变化。 */
+    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
+
+    /* 调度器启动前，硬件只初始化一次 */
+    LED_GPIO_Config();
+    BEEP_GPIO_Config();
+    KEY_GPIO_Config();
+    DHT11_GPIO_Config();
+    USART1_Init_115200();
+
+    LED_RGB(0, 0, 0);
+    BEEP_ALL_OFF();
+
+    /* 创建同步对象（必须早于任务创建，任务会用到） */
+    g_uart_queue = xQueueCreate(16, sizeof(uint8_t));
+    g_uart_mutex = xSemaphoreCreateMutex();
+
+    UART_Print("\r\n=== FreeRTOS 5-in-1 Demo (STM32F103ZE) ===\r\n");
+    UART_Print("CMD 1=RedLED 2=LEDOFF 3=BeepON 4=BeepOFF 5=BeepBlink d=DHT11 a=Auto\r\n");
+    UART_Print("KEY K1=RedLED5s  K2=BeepToggle\r\n");
+
+    /* 创建五个任务 */
+    xTaskCreate(Task_LED,   "LED",   128, NULL, 2, NULL);
+    xTaskCreate(Task_BEEP,  "BEEP",  128, NULL, 2, NULL);
+    xTaskCreate(Task_DHT11, "DHT11", 192, NULL, 2, NULL);
+    xTaskCreate(Task_KEY,   "KEY",   128, NULL, 2, NULL);
+    xTaskCreate(Task_UART,  "UART",  192, NULL, 3, NULL);
+
+    vTaskStartScheduler();   /* 启动后不再返回 */
+
+    while (1) { }
+}
+
+/*==================== 必需的钩子函数 ====================*/
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
+{
+    (void)xTask;
+    UART_Print("\r\n[FATAL] Stack overflow: ");
+    UART_Print(pcTaskName);
+    UART_Print("\r\n");
+    taskDISABLE_INTERRUPTS();
+    while (1) { }
+}
+/*##############################################################################
+  #                                                                            #
+  #  模式二：原裸机示例 1~7（原文件完整保留，DEMO_SELECT 选择运行哪一个）      #
+  #                                                                            #
+  ##############################################################################*/
+#else
+
+/******************************************************************************
   * @file     main.c
   * @brief    五个示例合并版 —— 通过顶部的 DEMO_SELECT 宏选择运行哪一个
   *
@@ -543,3 +1047,5 @@ int main(void)
 }
 
 #endif /* DEMO_DHT11_USART */
+
+#endif /* (BUILD_FREERTOS == 1) —— 双模式合并版结束 */

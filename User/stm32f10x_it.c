@@ -26,6 +26,13 @@
 /* Includes ------------------------------------------------------------------*/
 #include "stm32f10x_it.h"
 
+/* 双模式开关：0=裸机（保留下方 SVC/PendSV/SysTick 空函数）；
+                1=FreeRTOS（这三个函数由 port.c 接管，故不编译）。
+   与 main.c 的 BUILD_FREERTOS 保持一致；默认 1。 */
+#ifndef BUILD_FREERTOS
+#define BUILD_FREERTOS  1
+#endif
+
 extern void TimingDelay_Decrement(void);
 
 /** @addtogroup STM32F10x_StdPeriph_Template
@@ -104,6 +111,7 @@ void UsageFault_Handler(void)
   }
 }
 
+#if (BUILD_FREERTOS == 0)   /* 裸机模式：保留原有的三个空中断函数 */
 /**
   * @brief  This function handles SVCall exception.
   * @param  None
@@ -112,6 +120,7 @@ void UsageFault_Handler(void)
 void SVC_Handler(void)
 {
 }
+#endif
 
 /**
   * @brief  This function handles Debug Monitor exception.
@@ -122,6 +131,7 @@ void DebugMon_Handler(void)
 {
 }
 
+#if (BUILD_FREERTOS == 0)   /* 裸机模式：保留原有的三个空中断函数 */
 /**
   * @brief  This function handles PendSVC exception.
   * @param  None
@@ -140,6 +150,7 @@ void SysTick_Handler(void)
 {
 
 }
+#endif /* (BUILD_FREERTOS == 0) */
 
 
 /******************************************************************************/
