@@ -30,7 +30,7 @@
  * 六个独立任务并发运行，由 FreeRTOS V10.5.1 调度：
  *   1) Task_LED    : RGB 七色灯循环；被手动命令打断后 5 秒自动恢复循环
  *   2) Task_BEEP   : 蜂鸣器响应（关 / 常响 / 间断响 三种模式）
- *   3) Task_DHT11  : 每 2s 采集温湿度并打印；收到请求时下一个周期立即采
+ *   3) Task_DHT11  : 按需读取——仅收到 'd' 命令才读一次并打印，平时静默不刷屏
  *   4) Task_KEY    : 按键扫描  K1=蓝色亮5s  K2=LCD显示姓名学号
  *   5) Task_UART   : 串口命令解析（RXNE中断→队列→任务）
  *   6) Task_LCD    : ILI9341 LCD 显示"刘沙沙249051191042"（请求触发）
@@ -294,7 +294,9 @@ static void Task_BEEP(void *arg)
     }
 }
 
-/*==================== 任务 3：DHT11 周期采集 + 立即读取 ====================*/
+/*==================== 任务 3：DHT11 按需读取（仅收到 'd' 命令才读一次） ====================*/
+/* 改为请求驱动：平时静默，不再每 2s 刷屏报错。只有串口发 'd' 才读一次并打印，
+   这样即使没接 DHT11（例如接了 MPU6050），串口窗口也不会被错误信息刷满。 */
 static void Task_DHT11(void *arg)
 {
     DHT11_Data_TypeDef d;
@@ -306,29 +308,31 @@ static void Task_DHT11(void *arg)
 
     while (1)
     {
-        /* 处理上一次循环期间收到的立即读取请求（周期本身已保证>=2s间隔） */
+        /* 等待读取请求：没有请求就阻塞，不占用 CPU、不打印任何内容 */
         taskENTER_CRITICAL();
         req = g_dht_req;
         g_dht_req = 0u;
         taskEXIT_CRITICAL();
-        (void)req;   /* 本任务每周期都读，req 仅作为提示，保留接口 */
 
-        ret = DHT11_ReadData(&d);
+        if (req)
+        {
+            ret = DHT11_ReadData(&d);
 
-        if (ret == DHT11_OK)
-        {
-            UART_PrintDHT(&d);
-        }
-        else if (ret == DHT11_ERR_CHECKSUM)
-        {
-            UART_Print("DHT11 checksum error.\r\n");
-        }
-        else
-        {
-            UART_Print("DHT11 no response, check wiring.\r\n");
+            if (ret == DHT11_OK)
+            {
+                UART_PrintDHT(&d);
+            }
+            else if (ret == DHT11_ERR_CHECKSUM)
+            {
+                UART_Print("DHT11 checksum error.\r\n");
+            }
+            else
+            {
+                UART_Print("DHT11 no response, check wiring.\r\n");
+            }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(2000));   /* 采集周期 2s */
+        vTaskDelay(pdMS_TO_TICKS(20));    /* 20ms 轮询请求标志 */
     }
 }
 
