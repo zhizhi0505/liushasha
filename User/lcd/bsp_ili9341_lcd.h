@@ -52,4 +52,11 @@ void LCD_ShowString16(uint16_t x, uint16_t y,
                       const uint8_t *fonts[], uint16_t len,
                       uint16_t fg, uint16_t bg);
 
+/* 直接显示 ASCII 字符串（自动查 g_ascii_font 字库，字符宽 16px） */
+void LCD_ShowStr(uint16_t x, uint16_t y, const char *s,
+                 uint16_t fg, uint16_t bg);
+
+/* 画一条水平分隔线（单色实心，用于界面分区） */
+void LCD_DrawHLine(uint16_t x, uint16_t y, uint16_t w, uint16_t color);
+
 #endif /* __BSP_ILI9341_LCD_H */

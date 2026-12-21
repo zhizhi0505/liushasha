@@ -3,6 +3,7 @@
  * 依据野火指南者原理图 FSMC 网络表编写。
  *====================================================================*/
 #include "bsp_ili9341_lcd.h"
+#include "font_ascii.h"
 #include "stm32f10x_fsmc.h"
 
 /* 引脚宏 */
@@ -270,4 +271,28 @@ void LCD_ShowString16(uint16_t x, uint16_t y,
     {
         LCD_ShowChar16((uint16_t)(x + i * 16u), y, fonts[i], fg, bg);
     }
+}
+
+/* 直接显示 ASCII 字符串：自动查字库，超出字库范围的字符按空格处理 */
+void LCD_ShowStr(uint16_t x, uint16_t y, const char *s,
+                 uint16_t fg, uint16_t bg)
+{
+    uint16_t i = 0u;
+    char ch;
+    uint8_t idx;
+
+    while (*s != '\0')
+    {
+        ch = *s++;
+        idx = (uint8_t)(((uint8_t)ch >= FONT_ASCII_FIRST) &&
+                        ((uint8_t)ch < (uint8_t)(FONT_ASCII_FIRST + FONT_ASCII_COUNT)))
+              ? (uint8_t)((uint8_t)ch - FONT_ASCII_FIRST) : 0u;   /* 0 = 空格 */
+        LCD_ShowChar16((uint16_t)(x + i * 16u), y, g_ascii_font[idx], fg, bg);
+        i++;
+    }
+}
+
+void LCD_DrawHLine(uint16_t x, uint16_t y, uint16_t w, uint16_t color)
+{
+    LCD_FillRect(x, y, w, 1u, color);
 }

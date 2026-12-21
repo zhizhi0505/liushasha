@@ -27,13 +27,14 @@
 /*============================================================================*\
  * main.c —— FreeRTOS 五功能综合演示（野火指南者 STM32F103ZE）
  *
- * 六个独立任务并发运行，由 FreeRTOS V10.5.1 调度：
+ * 七个独立任务并发运行，由 FreeRTOS V10.5.1 调度：
  *   1) Task_LED    : RGB 七色灯循环；被手动命令打断后 5 秒自动恢复循环
  *   2) Task_BEEP   : 蜂鸣器响应（关 / 常响 / 间断响 三种模式）
- *   3) Task_DHT11  : 按需读取——仅收到 'd' 命令才读一次并打印，平时静默不刷屏
- *   4) Task_KEY    : 按键扫描  K1=蓝色亮5s  K2=LCD显示姓名学号
+ *   3) Task_DHT11  : 每 2s 静默采集温湿度(供LCD显示)；'d' 命令时打印一次
+ *   4) Task_KEY    : 按键扫描  K1=切换页面/底色(黑<->蓝)  K2=显示信息页
  *   5) Task_UART   : 串口命令解析（RXNE中断→队列→任务）
- *   6) Task_LCD    : ILI9341 LCD 显示"刘沙沙249051191042"（请求触发）
+ *   6) Task_LCD    : 页面刷新  P0=温湿度/运行时长/光敏  P1=FreeRTOS标识+姓名学号
+ *   7) Task_LIGHT  : 光敏/模拟量采集（PC1=ADC1_IN11，板载电位器）
  *
  * 全局共享状态一律在 taskENTER_CRITICAL/EXIT_CRITICAL 中访问；
  * 串口输出用互斥量 g_uart_mutex 保护，避免多任务打印交错。
@@ -42,10 +43,11 @@
  *   '1' 红灯亮(手动,5s后恢复七色循环)   '2' 红灯灭(全灭,5s后恢复)
  *   '3' 蜂鸣器响   '4' 蜂鸣器不响   '5' 蜂鸣器间断响(响300/停700)
  *   'd' 立即读一次 DHT11 并打印        'a' 立即恢复七色循环
- *   'b' 蓝色亮(手动,5s后恢复)          'n' LCD显示"刘沙沙249051191042"
- *   K1(PA0)=蓝色亮5s   K2(PC13)=LCD显示姓名学号
+ *   'b' 蓝色亮(手动,5s后恢复)          'n' 切到信息页(姓名学号)
+ *   'p' 切换 LCD 页面/底色(黑<->蓝)     'l' 打印一次光敏 ADC 值
+ *   K1(PA0)=切换页面/底色   K2(PC13)=显示 FreeRTOS 信息页
  *
- * LCD：ILI9341 FSMC 16bit 并口，上电即在屏幕上显示姓名学号。
+ * LCD：ILI9341 FSMC 16bit 并口；上电显示监控页(温度/湿度/运行时长/光敏)。
  *
  * 备份：原7个裸机示例=main_examples_backup.c；三任务基础版=main_freertos_basic_backup.c
 \*============================================================================*/
@@ -70,8 +72,23 @@ static const uint8_t *g_name_fonts[15] = {
     g_name_font[12], g_name_font[13], g_name_font[14]
 };
 
-/* LCD 姓名显示任务标志：1=需要在 LCD 上打印姓名学号 */
-static volatile uint8_t g_lcd_show_name = 0u;
+/*==================== LCD 界面状态（临界区保护） ====================*/
+#define LCD_PAGE_MONITOR   0u          /* 监控页：温度/湿度/运行时长/光敏 */
+#define LCD_PAGE_INFO      1u          /* 信息页：FreeRTOS标识 + 姓名学号 */
+
+static volatile uint8_t g_lcd_page     = LCD_PAGE_MONITOR;
+static volatile uint8_t g_lcd_bg       = 0u;   /* 0=黑底, 1=蓝底 */
+static volatile uint8_t g_lcd_redraw   = 1u;   /* 1=需要整页重绘 */
+
+/* DHT11 最近一次有效数据（供 LCD 显示；无传感器时保持 0，显示 --） */
+static volatile uint8_t g_humi_int = 0u, g_humi_dec = 0u;
+static volatile uint8_t g_temp_int = 0u, g_temp_dec = 0u;
+static volatile uint8_t g_temp_neg = 0u;
+static volatile uint8_t g_dht_ok   = 0u;   /* 1=有有效数据 */
+
+/* 光敏/模拟量：PC1(ADC1_IN11) 12位原始值 0..4095，换算为百分比 */
+static volatile uint16_t g_light_adc = 0u;
+static volatile uint8_t  g_light_pct = 0u;
 
 /*==================== 全局共享状态（临界区保护） ====================*/
 #define LED_MODE_AUTO     0u          /* 七色循环 */
@@ -117,6 +134,41 @@ void vAssertFailed(const char *file, int line)
 
     p = "]\r\n";
     while (*p) { while (!(USART1->SR & USART_SR_TXE)) { } USART1->DR = (uint16_t)*p++; }
+}
+
+/*==================== 光敏/模拟量采集（PC1 = ADC1_IN11） ====================*/
+/* 野火指南者：J10 跳帽接上后 PC1 连接板载电位器，作为光照/模拟量输入。
+   用寄存器独立模式 + 软件触发单次转换，不需要额外库文件。 */
+static void LIGHT_ADC_Init(void)
+{
+    /* PC1 模拟输入（CNF=00, MODE=00），开 GPIOC/ADC1 时钟 */
+    RCC->APB2ENR |= (RCC_APB2ENR_IOPCEN | RCC_APB2ENR_ADC1EN);
+    GPIOC->CRL &= ~((uint32_t)0x0F << 4);
+
+    /* ADC 时钟 = PCLK2/6 = 12MHz（ADCPRE=10，不能超过 14MHz） */
+    RCC->CFGR &= ~((uint32_t)0x03 << 14);
+    RCC->CFGR |=  ((uint32_t)0x02 << 14);
+
+    ADC1->CR1 = 0u;                        /* 独立模式，非扫描 */
+    ADC1->CR2 = ADC_CR2_ADON;              /* 上电 */
+    ADC1->CR2 |= ADC_CR2_RSTCAL;           /* 复位校准 */
+    while (ADC1->CR2 & ADC_CR2_RSTCAL) { }
+    ADC1->CR2 |= ADC_CR2_CAL;              /* AD 校准 */
+    while (ADC1->CR2 & ADC_CR2_CAL) { }
+
+    /* 规则通道1 = 通道11(PC1)，采样时间 239.5 周期（抗噪声） */
+    ADC1->SMPR1 |= ((uint32_t)0x07 << 3);
+    ADC1->SQR1  = 0u;                      /* 1 个转换 */
+    ADC1->SQR3  = 11u;
+    ADC1->CR2  |= ADC_CR2_EXTSEL;          /* 软件触发 SWSTART */
+}
+
+static uint16_t LIGHT_ADC_Read(void)
+{
+    ADC1->CR2 |= ADC_CR2_ADON;             /* 唤醒（单次模式下兼作启动准备） */
+    ADC1->CR2 |= ADC_CR2_SWSTART;          /* 启动转换 */
+    while (!(ADC1->SR & ADC_SR_EOC)) { }
+    return (uint16_t)(ADC1->DR & (uint16_t)0x0FFF);
 }
 
 /*==================== 串口底层 ====================*/
@@ -294,9 +346,10 @@ static void Task_BEEP(void *arg)
     }
 }
 
-/*==================== 任务 3：DHT11 按需读取（仅收到 'd' 命令才读一次） ====================*/
-/* 改为请求驱动：平时静默，不再每 2s 刷屏报错。只有串口发 'd' 才读一次并打印，
-   这样即使没接 DHT11（例如接了 MPU6050），串口窗口也不会被错误信息刷满。 */
+/*==================== 任务 3：DHT11 静默周期采集 ====================*/
+/* 每 2s 读一次，只把结果存进全局变量供 LCD 显示，平时不打印任何内容；
+   仅当串口发 'd'（g_dht_req）时才把本次结果打印一次。
+   这样既让 LCD 有实时温湿度数据，又不会像早期版本那样每 2s 刷屏报错。 */
 static void Task_DHT11(void *arg)
 {
     DHT11_Data_TypeDef d;
@@ -308,7 +361,25 @@ static void Task_DHT11(void *arg)
 
     while (1)
     {
-        /* 等待读取请求：没有请求就阻塞，不占用 CPU、不打印任何内容 */
+        ret = DHT11_ReadData(&d);
+
+        if (ret == DHT11_OK)
+        {
+            taskENTER_CRITICAL();
+            g_humi_int = d.humi_int; g_humi_dec = d.humi_dec;
+            g_temp_int = d.temp_int; g_temp_dec = d.temp_dec;
+            g_temp_neg = d.temp_neg;
+            g_dht_ok   = 1u;
+            taskEXIT_CRITICAL();
+        }
+        else
+        {
+            taskENTER_CRITICAL();
+            g_dht_ok = 0u;               /* 无传感器/校验错：LCD 显示 -- */
+            taskEXIT_CRITICAL();
+        }
+
+        /* 取走打印请求：只有 'd' 命令才输出一行 */
         taskENTER_CRITICAL();
         req = g_dht_req;
         g_dht_req = 0u;
@@ -316,23 +387,35 @@ static void Task_DHT11(void *arg)
 
         if (req)
         {
-            ret = DHT11_ReadData(&d);
-
-            if (ret == DHT11_OK)
-            {
-                UART_PrintDHT(&d);
-            }
-            else if (ret == DHT11_ERR_CHECKSUM)
-            {
-                UART_Print("DHT11 checksum error.\r\n");
-            }
-            else
-            {
-                UART_Print("DHT11 no response, check wiring.\r\n");
-            }
+            if (ret == DHT11_OK)                    { UART_PrintDHT(&d); }
+            else if (ret == DHT11_ERR_CHECKSUM)     { UART_Print("DHT11 checksum error.\r\n"); }
+            else                                    { UART_Print("DHT11 no response, check wiring.\r\n"); }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(20));    /* 20ms 轮询请求标志 */
+        vTaskDelay(pdMS_TO_TICKS(2000));   /* 采集周期 2s，同时满足 DHT11 最小间隔 */
+    }
+}
+
+/*==================== 任务 7：光敏/模拟量采集 ====================*/
+/* 周期读 PC1(ADC1_IN11) 板载电位器，换算成 0~100% 供 LCD 显示。
+   没有光敏电阻时该值由电位器给出，仍是一个有效的模拟量采集任务。 */
+static void Task_LIGHT(void *arg)
+{
+    uint16_t adc;
+    uint8_t  pct;
+
+    (void)arg;
+    while (1)
+    {
+        adc = LIGHT_ADC_Read();
+        pct = (uint8_t)(((uint32_t)adc * 100u) / 4095u);
+
+        taskENTER_CRITICAL();
+        g_light_adc = adc;
+        g_light_pct = pct;
+        taskEXIT_CRITICAL();
+
+        vTaskDelay(pdMS_TO_TICKS(500));   /* 500ms 采集周期 */
     }
 }
 
@@ -344,15 +427,22 @@ static void Task_KEY(void *arg)
     {
         if (KEY1_PressEvent())
         {
-            LED_SetManual(0, 0, 1);     /* K1：蓝色亮 5s，之后恢复七色循环 */
-            UART_Print("[KEY1] Blue LED ON for 5s.\r\n");
+            /* K1：切换页面 + 底色（黑底 <-> 蓝底），并请求整页重绘 */
+            taskENTER_CRITICAL();
+            g_lcd_bg     = (uint8_t)(g_lcd_bg ^ 1u);
+            g_lcd_page   = (uint8_t)(g_lcd_page ^ 1u);
+            g_lcd_redraw = 1u;
+            taskEXIT_CRITICAL();
+            UART_Print("[KEY1] Switch LCD page / background.\r\n");
         }
         if (KEY2_PressEvent())
         {
+            /* K2：强制切到信息页，显示 FreeRTOS 标识 + 姓名 + 学号 */
             taskENTER_CRITICAL();
-            g_lcd_show_name = 1u;       /* K2：LCD 显示"刘沙沙249051191042" */
+            g_lcd_page   = LCD_PAGE_INFO;
+            g_lcd_redraw = 1u;
             taskEXIT_CRITICAL();
-            UART_Print("[KEY2] LCD show name.\r\n");
+            UART_Print("[KEY2] LCD info page (FreeRTOS / name / ID).\r\n");
         }
         vTaskDelay(pdMS_TO_TICKS(20));   /* 20ms 扫描周期，兼顾按键消抖 */
     }
@@ -415,9 +505,38 @@ static void Task_UART(void *arg)
                 case 'n':
                 case 'N':
                     taskENTER_CRITICAL();
-                    g_lcd_show_name = 1u;      /* 请求 LCD 显示姓名学号 */
+                    g_lcd_page   = LCD_PAGE_INFO;   /* 信息页：FreeRTOS + 姓名 + 学号 */
+                    g_lcd_redraw = 1u;
                     taskEXIT_CRITICAL();
-                    UART_Print("CMD: LCD show name: 249051191042\r\n");
+                    UART_Print("CMD: LCD info page, ID 249051191042\r\n");
+                    break;
+                case 'p':
+                case 'P':
+                    taskENTER_CRITICAL();
+                    g_lcd_bg     = (uint8_t)(g_lcd_bg ^ 1u);
+                    g_lcd_page   = (uint8_t)(g_lcd_page ^ 1u);
+                    g_lcd_redraw = 1u;
+                    taskEXIT_CRITICAL();
+                    UART_Print("CMD: Switch LCD page / background\r\n");
+                    break;
+                case 'l':
+                case 'L':
+                    {
+                        uint16_t adc;
+                        uint8_t  pct;
+                        taskENTER_CRITICAL();
+                        adc = g_light_adc;
+                        pct = g_light_pct;
+                        taskEXIT_CRITICAL();
+                        UART_Print("CMD: Light ADC = ");
+                        xSemaphoreTake(g_uart_mutex, portMAX_DELAY);
+                        UART_PutNumber_Unsafe(adc);
+                        UART_PutChar(' '); UART_PutChar('(');
+                        UART_PutNumber_Unsafe(pct);
+                        UART_PutChar('%'); UART_PutChar(')');
+                        UART_PutChar('\r'); UART_PutChar('\n');
+                        xSemaphoreGive(g_uart_mutex);
+                    }
                     break;
                 default:
                     break;               /* 忽略其它字符 */
@@ -426,29 +545,147 @@ static void Task_UART(void *arg)
     }
 }
 
-/*==================== 任务 6：LCD 姓名学号显示 ====================*/
+/*==================== LCD 界面绘制辅助 ====================*/
+/* 显示无符号十进制整数（自动格式化，不用 sprintf 以节省栈） */
+static void LCD_ShowUInt(uint16_t x, uint16_t y, uint32_t num,
+                         uint16_t fg, uint16_t bg)
+{
+    char buf[12];
+    uint8_t i = 0u, j;
+    char t;
+
+    if (num == 0u) { buf[i++] = '0'; }
+    while (num > 0u) { buf[i++] = (char)('0' + (num % 10u)); num /= 10u; }
+    buf[i] = '\0';
+    for (j = 0u; j < (uint8_t)(i / 2u); j++)
+    {
+        t = buf[j]; buf[j] = buf[(uint8_t)(i - 1u - j)]; buf[(uint8_t)(i - 1u - j)] = t;
+    }
+    LCD_ShowStr(x, y, buf, fg, bg);
+}
+
+static uint16_t LCD_Bg(void)
+{
+    return (g_lcd_bg != 0u) ? LCD_COLOR_BLUE : LCD_COLOR_BLACK;
+}
+
+static uint16_t LCD_Fg(void)
+{
+    return (g_lcd_bg != 0u) ? LCD_COLOR_WHITE : LCD_COLOR_CYAN;
+}
+
+/* 整页静态框架（只在切换页面/底色时画一次，避免闪烁） */
+static void LCD_DrawFrame(uint8_t page)
+{
+    uint16_t fg = LCD_Fg();
+    uint16_t bg = LCD_Bg();
+
+    LCD_Clear(bg);
+    if (page == LCD_PAGE_MONITOR)
+    {
+        LCD_ShowStr(8u, 8u,   "  ENV MONITOR", LCD_COLOR_YELLOW, bg);
+        LCD_DrawHLine(8u, 30u, 304u, fg);
+        LCD_ShowStr(8u, 46u,  "TEMP  :", fg, bg);
+        LCD_ShowStr(8u, 72u,  "HUMI  :", fg, bg);
+        LCD_ShowStr(8u, 98u,  "UPTIME:", fg, bg);
+        LCD_ShowStr(8u, 124u, "LIGHT :", fg, bg);
+        LCD_DrawHLine(8u, 150u, 304u, fg);
+        LCD_ShowStr(8u, 166u, "FreeRTOS 7-TASK", fg, bg);
+        LCD_ShowStr(8u, 202u, "K1:PAGE  K2:INFO", LCD_COLOR_YELLOW, bg);
+    }
+    else
+    {
+        static const uint8_t *namefonts[3];
+        uint8_t k;
+        for (k = 0u; k < 3u; k++) { namefonts[k] = g_name_fonts[k]; }
+
+        LCD_ShowStr(8u, 8u,   "  FreeRTOS", LCD_COLOR_YELLOW, bg);
+        LCD_ShowStr(8u, 30u,  "  V10.5.1  DEMO", LCD_COLOR_YELLOW, bg);
+        LCD_DrawHLine(8u, 52u, 304u, fg);
+        LCD_ShowStr(8u, 62u,  "NAME:", fg, bg);
+        LCD_ShowString16(96u, 84u, namefonts, 3u, fg, bg);  /* 刘沙沙 */
+        LCD_ShowStr(8u, 112u, "ID: 249051191042", fg, bg);
+        LCD_DrawHLine(8u, 140u, 304u, fg);
+        LCD_ShowStr(8u, 156u, "UPTIME:", fg, bg);
+        LCD_ShowStr(8u, 202u, "K1: BACK TO MON.", LCD_COLOR_YELLOW, bg);
+    }
+}
+
+/* 刷新动态数值区：先用底色覆盖再重写，不整屏清，避免闪烁 */
+static void LCD_UpdateValues(uint8_t page, uint8_t dht_ok,
+                             uint8_t ti, uint8_t tdec, uint8_t tneg,
+                             uint8_t hi, uint8_t hdec,
+                             uint8_t lpct, uint32_t uptime)
+{
+    uint16_t fg = LCD_Fg();
+    uint16_t bg = LCD_Bg();
+    uint16_t vx = 112u;
+
+    if (page == LCD_PAGE_MONITOR)
+    {
+        LCD_FillRect(vx, 46u, 200u, 16u, bg);
+        LCD_FillRect(vx, 72u, 200u, 16u, bg);
+        LCD_FillRect(vx, 98u, 200u, 16u, bg);
+        LCD_FillRect(vx, 124u, 200u, 16u, bg);
+
+        if (dht_ok)
+        {
+            if (tneg) { LCD_ShowStr(vx, 46u, "-", fg, bg); LCD_ShowUInt(vx + 16u, 46u, ti, fg, bg); }
+            else      { LCD_ShowUInt(vx, 46u, ti, fg, bg); }
+            LCD_ShowStr(vx + 48u, 46u, ".", fg, bg);
+            LCD_ShowUInt(vx + 64u, 46u, tdec, fg, bg);
+            LCD_ShowStr(vx + 80u, 46u, " C", fg, bg);
+
+            LCD_ShowUInt(vx, 72u, hi, fg, bg);
+            LCD_ShowStr(vx + 48u, 72u, ".", fg, bg);
+            LCD_ShowUInt(vx + 64u, 72u, hdec, fg, bg);
+            LCD_ShowStr(vx + 80u, 72u, " %", fg, bg);
+        }
+        else
+        {
+            LCD_ShowStr(vx, 46u, "--.- C", fg, bg);   /* 未接 DHT11 */
+            LCD_ShowStr(vx, 72u, "--.- %", fg, bg);
+        }
+
+        LCD_ShowUInt(vx, 98u, uptime, fg, bg);
+        LCD_ShowStr(vx + 64u, 98u, "s", fg, bg);
+        LCD_ShowUInt(vx, 124u, lpct, fg, bg);
+        LCD_ShowStr(vx + 48u, 124u, "%", fg, bg);
+    }
+    else
+    {
+        LCD_FillRect(vx, 156u, 200u, 16u, bg);
+        LCD_ShowUInt(vx, 156u, uptime, fg, bg);
+        LCD_ShowStr(vx + 64u, 156u, "s", fg, bg);
+    }
+}
+
+/*==================== 任务 6：LCD 双页面刷新 ====================*/
 static void Task_LCD(void *arg)
 {
-    uint8_t show;
-    static const uint8_t *fonts[15];
-    uint8_t i;
+    uint8_t page, redraw, dht_ok;
+    uint8_t ti, tdec, tneg, hi, hdec, lpct;
+    uint32_t uptime;
 
     (void)arg;
     while (1)
     {
         taskENTER_CRITICAL();
-        show = g_lcd_show_name;
-        g_lcd_show_name = 0u;          /* 取走请求 */
+        page   = g_lcd_page;
+        redraw = g_lcd_redraw;
+        g_lcd_redraw = 0u;
+        dht_ok = g_dht_ok;
+        ti = g_temp_int; tdec = g_temp_dec; tneg = g_temp_neg;
+        hi = g_humi_int; hdec = g_humi_dec;
+        lpct = g_light_pct;
         taskEXIT_CRITICAL();
 
-        if (show)
-        {
-            /* 清黑底，居中显示"刘沙沙249051191042"（15字符*16=240px < 320px） */
-            LCD_Clear(LCD_COLOR_BLACK);
-            for (i = 0u; i < 15u; i++) { fonts[i] = g_name_fonts[i]; }
-            LCD_ShowString16(40u, 112u, fonts, 15u, LCD_COLOR_CYAN, LCD_COLOR_BLACK);
-        }
-        vTaskDelay(pdMS_TO_TICKS(50));
+        uptime = (uint32_t)(xTaskGetTickCount() / configTICK_RATE_HZ);
+
+        if (redraw) { LCD_DrawFrame(page); }
+        LCD_UpdateValues(page, dht_ok, ti, tdec, tneg, hi, hdec, lpct, uptime);
+
+        vTaskDelay(pdMS_TO_TICKS(500));   /* 2Hz 刷新，运行时长每秒变化一次 */
     }
 }
 
@@ -512,36 +749,33 @@ int main(void)
     KEY_GPIO_Config();
     DHT11_GPIO_Config();
     USART1_Init_115200();
+    LIGHT_ADC_Init();                   /* 光敏/模拟量采集 PC1(ADC1_IN11) */
     LCD_Init();                         /* 初始化 ILI9341 LCD（FSMC 16bit） */
 
     LED_RGB(0, 0, 0);
     BEEP_ALL_OFF();
 
-    /* 让板子亮起来：LCD 上电即显示姓名学号，LED 进入七色循环由任务驱动 */
-    LCD_Clear(LCD_COLOR_BLACK);
-    {
-        static const uint8_t *init_fonts[15];
-        uint8_t k;
-        for (k = 0u; k < 15u; k++) { init_fonts[k] = g_name_fonts[k]; }
-        LCD_ShowString16(40u, 112u, init_fonts, 15u, LCD_COLOR_CYAN, LCD_COLOR_BLACK);
-    }
+    /* 上电先画监控页框架（温度/湿度/运行时长/光敏 + 按键提示） */
+    LCD_DrawFrame(LCD_PAGE_MONITOR);
 
     /* 创建同步对象（必须早于任务创建，任务会用到） */
     g_uart_queue = xQueueCreate(16, sizeof(uint8_t));
     g_uart_mutex = xSemaphoreCreateMutex();
 
-    UART_Print("\r\n=== FreeRTOS 6-in-1 Demo (STM32F103ZE) ===\r\n");
+    UART_Print("\r\n=== FreeRTOS 7-Task LCD Demo (STM32F103ZE) ===\r\n");
+    UART_Print("LCD P0:TEMP/HUMI/UPTIME/LIGHT  P1:FreeRTOS+NAME+ID\r\n");
     UART_Print("CMD 1=RedLED 2=LEDOFF 3=BeepON 4=BeepOFF 5=BeepBlink d=DHT11 a=Auto\r\n");
-    UART_Print("CMD b=BlueLED5s  n=LCD show name (LiuShasha 249051191042)\r\n");
-    UART_Print("KEY K1=BlueLED5s  K2=LCD show name\r\n");
+    UART_Print("CMD b=BlueLED5s n=InfoPage p=SwitchPage/BG l=LightADC\r\n");
+    UART_Print("KEY K1=Page/BG(black<->blue)  K2=InfoPage\r\n");
 
-    /* 创建六个任务 */
+    /* 创建七个任务（原有六项全部保留，新增光敏采集） */
     xTaskCreate(Task_LED,   "LED",   128, NULL, 2, NULL);
     xTaskCreate(Task_BEEP,  "BEEP",  128, NULL, 2, NULL);
     xTaskCreate(Task_DHT11, "DHT11", 192, NULL, 2, NULL);
     xTaskCreate(Task_KEY,   "KEY",   128, NULL, 2, NULL);
     xTaskCreate(Task_UART,  "UART",  192, NULL, 3, NULL);
-    xTaskCreate(Task_LCD,   "LCD",   128, NULL, 2, NULL);
+    xTaskCreate(Task_LCD,   "LCD",   192, NULL, 2, NULL);
+    xTaskCreate(Task_LIGHT, "LIGHT", 128, NULL, 2, NULL);
 
     vTaskStartScheduler();   /* 启动后不再返回 */
 
