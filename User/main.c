@@ -27,12 +27,13 @@
 /*============================================================================*\
  * main.c —— FreeRTOS 五功能综合演示（野火指南者 STM32F103ZE）
  *
- * 五个独立任务并发运行，由 FreeRTOS V10.5.1 调度：
+ * 六个独立任务并发运行，由 FreeRTOS V10.5.1 调度：
  *   1) Task_LED    : RGB 七色灯循环；被手动命令打断后 5 秒自动恢复循环
  *   2) Task_BEEP   : 蜂鸣器响应（关 / 常响 / 间断响 三种模式）
  *   3) Task_DHT11  : 每 2s 采集温湿度并打印；收到请求时下一个周期立即采
- *   4) Task_KEY    : 按键扫描  K1=红灯亮5s  K2=蜂鸣器开/关切换
+ *   4) Task_KEY    : 按键扫描  K1=蓝色亮5s  K2=LCD显示姓名学号
  *   5) Task_UART   : 串口命令解析（RXNE中断→队列→任务）
+ *   6) Task_LCD    : ILI9341 LCD 显示"刘沙沙249051191042"（请求触发）
  *
  * 全局共享状态一律在 taskENTER_CRITICAL/EXIT_CRITICAL 中访问；
  * 串口输出用互斥量 g_uart_mutex 保护，避免多任务打印交错。
@@ -41,7 +42,10 @@
  *   '1' 红灯亮(手动,5s后恢复七色循环)   '2' 红灯灭(全灭,5s后恢复)
  *   '3' 蜂鸣器响   '4' 蜂鸣器不响   '5' 蜂鸣器间断响(响300/停700)
  *   'd' 立即读一次 DHT11 并打印        'a' 立即恢复七色循环
- *   K1(PA0)=红灯亮5s   K2(PC13)=蜂鸣器开/关切换
+ *   'b' 蓝色亮(手动,5s后恢复)          'n' LCD显示"刘沙沙249051191042"
+ *   K1(PA0)=蓝色亮5s   K2(PC13)=LCD显示姓名学号
+ *
+ * LCD：ILI9341 FSMC 16bit 并口，上电即在屏幕上显示姓名学号。
  *
  * 备份：原7个裸机示例=main_examples_backup.c；三任务基础版=main_freertos_basic_backup.c
 \*============================================================================*/
@@ -54,6 +58,20 @@
 #include "bsp_beep.h"
 #include "bsp_key.h"
 #include "bsp_dht11.h"
+#include "bsp_ili9341_lcd.h"
+
+/* 中文点阵字模："刘沙沙249051191042"（15 字符，16x16，行优先） */
+#include "font_name.h"
+/* 每字符字模首地址指针数组，供 LCD_ShowString16 使用 */
+static const uint8_t *g_name_fonts[15] = {
+    g_name_font[0],  g_name_font[1],  g_name_font[2],  g_name_font[3],
+    g_name_font[4],  g_name_font[5],  g_name_font[6],  g_name_font[7],
+    g_name_font[8],  g_name_font[9],  g_name_font[10], g_name_font[11],
+    g_name_font[12], g_name_font[13], g_name_font[14]
+};
+
+/* LCD 姓名显示任务标志：1=需要在 LCD 上打印姓名学号 */
+static volatile uint8_t g_lcd_show_name = 0u;
 
 /*==================== 全局共享状态（临界区保护） ====================*/
 #define LED_MODE_AUTO     0u          /* 七色循环 */
@@ -322,24 +340,15 @@ static void Task_KEY(void *arg)
     {
         if (KEY1_PressEvent())
         {
-            LED_SetManual(1, 0, 0);     /* K1：红灯亮 5s */
-            UART_Print("[KEY1] Red LED ON for 5s.\r\n");
+            LED_SetManual(0, 0, 1);     /* K1：蓝色亮 5s，之后恢复七色循环 */
+            UART_Print("[KEY1] Blue LED ON for 5s.\r\n");
         }
         if (KEY2_PressEvent())
         {
-            uint8_t newmode;
             taskENTER_CRITICAL();
-            newmode = (g_beep_mode == BEEP_MODE_OFF) ? BEEP_MODE_ON : BEEP_MODE_OFF;
-            g_beep_mode = newmode;
+            g_lcd_show_name = 1u;       /* K2：LCD 显示"刘沙沙249051191042" */
             taskEXIT_CRITICAL();
-            if (newmode == BEEP_MODE_ON)
-            {
-                UART_Print("[KEY2] Beeper ON.\r\n");
-            }
-            else
-            {
-                UART_Print("[KEY2] Beeper OFF.\r\n");
-            }
+            UART_Print("[KEY2] LCD show name.\r\n");
         }
         vTaskDelay(pdMS_TO_TICKS(20));   /* 20ms 扫描周期，兼顾按键消抖 */
     }
@@ -394,10 +403,48 @@ static void Task_UART(void *arg)
                     LED_ResumeAuto();
                     UART_Print("CMD: Resume 7-color cycle\r\n");
                     break;
+                case 'b':
+                case 'B':
+                    LED_SetManual(0, 0, 1);   /* 蓝色：R灭 G灭 B亮，5s后恢复 */
+                    UART_Print("CMD: Blue LED ON (auto resume in 5s)\r\n");
+                    break;
+                case 'n':
+                case 'N':
+                    taskENTER_CRITICAL();
+                    g_lcd_show_name = 1u;      /* 请求 LCD 显示姓名学号 */
+                    taskEXIT_CRITICAL();
+                    UART_Print("CMD: LCD show name: 249051191042\r\n");
+                    break;
                 default:
                     break;               /* 忽略其它字符 */
             }
         }
+    }
+}
+
+/*==================== 任务 6：LCD 姓名学号显示 ====================*/
+static void Task_LCD(void *arg)
+{
+    uint8_t show;
+    static const uint8_t *fonts[15];
+    uint8_t i;
+
+    (void)arg;
+    while (1)
+    {
+        taskENTER_CRITICAL();
+        show = g_lcd_show_name;
+        g_lcd_show_name = 0u;          /* 取走请求 */
+        taskEXIT_CRITICAL();
+
+        if (show)
+        {
+            /* 清黑底，居中显示"刘沙沙249051191042"（15字符*16=240px < 320px） */
+            LCD_Clear(LCD_COLOR_BLACK);
+            for (i = 0u; i < 15u; i++) { fonts[i] = g_name_fonts[i]; }
+            LCD_ShowString16(40u, 112u, fonts, 15u, LCD_COLOR_CYAN, LCD_COLOR_BLACK);
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
@@ -461,24 +508,36 @@ int main(void)
     KEY_GPIO_Config();
     DHT11_GPIO_Config();
     USART1_Init_115200();
+    LCD_Init();                         /* 初始化 ILI9341 LCD（FSMC 16bit） */
 
     LED_RGB(0, 0, 0);
     BEEP_ALL_OFF();
+
+    /* 让板子亮起来：LCD 上电即显示姓名学号，LED 进入七色循环由任务驱动 */
+    LCD_Clear(LCD_COLOR_BLACK);
+    {
+        static const uint8_t *init_fonts[15];
+        uint8_t k;
+        for (k = 0u; k < 15u; k++) { init_fonts[k] = g_name_fonts[k]; }
+        LCD_ShowString16(40u, 112u, init_fonts, 15u, LCD_COLOR_CYAN, LCD_COLOR_BLACK);
+    }
 
     /* 创建同步对象（必须早于任务创建，任务会用到） */
     g_uart_queue = xQueueCreate(16, sizeof(uint8_t));
     g_uart_mutex = xSemaphoreCreateMutex();
 
-    UART_Print("\r\n=== FreeRTOS 5-in-1 Demo (STM32F103ZE) ===\r\n");
+    UART_Print("\r\n=== FreeRTOS 6-in-1 Demo (STM32F103ZE) ===\r\n");
     UART_Print("CMD 1=RedLED 2=LEDOFF 3=BeepON 4=BeepOFF 5=BeepBlink d=DHT11 a=Auto\r\n");
-    UART_Print("KEY K1=RedLED5s  K2=BeepToggle\r\n");
+    UART_Print("CMD b=BlueLED5s  n=LCD show name (LiuShasha 249051191042)\r\n");
+    UART_Print("KEY K1=BlueLED5s  K2=LCD show name\r\n");
 
-    /* 创建五个任务 */
+    /* 创建六个任务 */
     xTaskCreate(Task_LED,   "LED",   128, NULL, 2, NULL);
     xTaskCreate(Task_BEEP,  "BEEP",  128, NULL, 2, NULL);
     xTaskCreate(Task_DHT11, "DHT11", 192, NULL, 2, NULL);
     xTaskCreate(Task_KEY,   "KEY",   128, NULL, 2, NULL);
     xTaskCreate(Task_UART,  "UART",  192, NULL, 3, NULL);
+    xTaskCreate(Task_LCD,   "LCD",   128, NULL, 2, NULL);
 
     vTaskStartScheduler();   /* 启动后不再返回 */
 
