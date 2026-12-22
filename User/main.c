@@ -402,6 +402,20 @@ static void UART_PutNumber_Unsafe(uint32_t num)
     }
 }
 
+/* 裸发字符串（调度器启动前/诊断用，不依赖互斥量） */
+static void UART_PutString_Unsafe(const char *s)
+{
+    while (*s) { UART_PutChar(*s++); }
+}
+
+/* 裸发一个字节的十六进制（两位） */
+static void UART_PutHex_Unsafe(uint16_t v)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    UART_PutChar(hex[(v >> 4u) & 0x0Fu]);
+    UART_PutChar(hex[v & 0x0Fu]);
+}
+
 /* 线程安全打印字符串 */
 static void UART_Print(const char *s)
 {
@@ -1071,6 +1085,18 @@ int main(void)
     USART1_Init_115200();
     LIGHT_ADC_Init();                   /* 光敏/模拟量采集 PC1(ADC1_IN11) */
     LCD_Init();                         /* 初始化 ILI9341 LCD（FSMC 16bit） */
+
+    /* 诊断：上电打印读到的屏幕驱动芯片 ID。ILI9341 应=0x9341(37697)。
+       若为 0 或 65535，说明 FSMC 读不到屏幕——排针接触不良或屏幕型号不符。 */
+    {
+        uint16_t lcd_id = LCD_ReadID();
+        UART_PutString_Unsafe("[LCD] ID=0x");
+        UART_PutHex_Unsafe((uint16_t)(lcd_id >> 8));
+        UART_PutHex_Unsafe((uint16_t)(lcd_id & 0xFFu));
+        UART_PutString_Unsafe(" (");
+        UART_PutNumber_Unsafe(lcd_id);
+        UART_PutString_Unsafe(") expect 0x9341=37697\r\n");
+    }
 
     LED_RGB(0, 0, 0);
     BEEP_ALL_OFF();

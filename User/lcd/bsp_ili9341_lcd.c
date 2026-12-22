@@ -208,6 +208,21 @@ void LCD_SetBacklight(uint8_t on)
     if (on) { LCD_BL_ON(); } else { LCD_BL_OFF(); }
 }
 
+/* 读驱动芯片 ID：发 0xD3 后连续读 4 次，取第 2、3 字节拼成 0x9341。
+   若读到 0x0000/0xFFFF 说明 FSMC 读不到屏幕，多为接触不良或型号不符。 */
+uint16_t LCD_ReadID(void)
+{
+    uint16_t a, b;
+
+    LCD_WR_REG(0xD3u);
+    (void)FSMC_LCD_DATA_ADDR;   /* dummy read */
+    a = FSMC_LCD_DATA_ADDR;     /* 0x00 */
+    b = FSMC_LCD_DATA_ADDR;     /* 0x93 */
+    a = FSMC_LCD_DATA_ADDR;     /* 0x93 */
+    b = FSMC_LCD_DATA_ADDR;     /* 0x41 */
+    return (uint16_t)((a << 8) | b);
+}
+
 /* 设置GRAM地址窗口 */
 static void LCD_SetWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
