@@ -22,8 +22,10 @@
 
 #define LCD_RST_SET()  GPIO_SetBits(LCD_RST_PORT, LCD_RST_PIN)
 #define LCD_RST_CLR()  GPIO_ResetBits(LCD_RST_PORT, LCD_RST_PIN)
-#define LCD_BL_ON()    GPIO_SetBits(LCD_BL_PORT, LCD_BL_PIN)
-#define LCD_BL_OFF()   GPIO_ResetBits(LCD_BL_PORT, LCD_BL_PIN)
+/* 野火指南者 3.2寸屏：LCD_BK(PD12) 经 NPN 三极管驱动，低电平点亮背光。
+   之前极性写反导致初始化后背光被关 -> 全黑。 */
+#define LCD_BL_ON()    GPIO_ResetBits(LCD_BL_PORT, LCD_BL_PIN)   /* 低电平点亮 */
+#define LCD_BL_OFF()   GPIO_SetBits(LCD_BL_PORT, LCD_BL_PIN)     /* 高电平熄灭 */
 
 /* 简单延时（调度器启动前调用，不依赖 RTOS） */
 static void lcd_delay_ms(volatile uint32_t n)

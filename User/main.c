@@ -846,6 +846,18 @@ static void Task_UART(void *arg)
                     taskEXIT_CRITICAL();
                     UART_Print("CMD: LCD self-test (RED/GREEN/BLUE/WHITE)\r\n");
                     break;
+                case 'k':
+                case 'K':
+                    /* 背光切换保险：直接翻转 PD12，用于验证背光极性。
+                       板子刚上电若全黑，多发几次 k 看屏幕是否明暗变化。 */
+                    {
+                        static uint8_t bl_toggle = 0u;
+                        bl_toggle = (uint8_t)!bl_toggle;
+                        LCD_SetBacklight(bl_toggle);
+                        UART_Print("CMD: Backlight toggle -> ");
+                        UART_Print(bl_toggle ? "ON\r\n" : "OFF\r\n");
+                    }
+                    break;
                 default:
                     break;               /* 忽略其它字符 */
             }
@@ -1137,7 +1149,7 @@ int main(void)
     UART_Print("LCD P0:TEMP/HUMI/UPTIME/LIGHT/STEP  P1:FreeRTOS+NAME+ID\r\n");
     UART_Print("CMD 1=RedLED 2=LEDOFF 3=BeepON 4=BeepOFF 5=BeepBlink d=DHT11 a=Auto\r\n");
     UART_Print("CMD b=BlueLED5s n=InfoPage p=SwitchPage/BG l=LightADC\r\n");
-    UART_Print("CMD s=PrintSteps z=ResetSteps c=LCDselftest (MPU6050: shake -> STEP+1)\r\n");
+    UART_Print("CMD s=PrintSteps z=ResetSteps c=LCDselftest k=BacklightToggle\r\n");
     UART_Print("KEY K1=Page/BG(black<->blue)  K2=InfoPage\r\n");
 
     /* 创建八个任务（原有七项全部保留，新增 MPU6050 计步） */
