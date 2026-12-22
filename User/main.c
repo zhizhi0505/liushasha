@@ -27,7 +27,7 @@
 /*============================================================================*\
  * main.c —— FreeRTOS 五功能综合演示（野火指南者 STM32F103ZE）
  *
- * 七个独立任务并发运行，由 FreeRTOS V10.5.1 调度：
+ * 八个独立任务并发运行，由 FreeRTOS V10.5.1 调度：
  *   1) Task_LED    : RGB 七色灯循环；被手动命令打断后 5 秒自动恢复循环
  *   2) Task_BEEP   : 蜂鸣器响应（关 / 常响 / 间断响 三种模式）
  *   3) Task_DHT11  : 每 2s 静默采集温湿度(供LCD显示)；'d' 命令时打印一次
@@ -35,6 +35,7 @@
  *   5) Task_UART   : 串口命令解析（RXNE中断→队列→任务）
  *   6) Task_LCD    : 页面刷新  P0=温湿度/运行时长/光敏  P1=FreeRTOS标识+姓名学号
  *   7) Task_LIGHT  : 光敏/模拟量采集（PC1=ADC1_IN11，板载电位器）
+ *   8) Task_MPU6050: GY-521(MPU6050) 软件I2C读三轴加速度，晃动检测计步
  *
  * 全局共享状态一律在 taskENTER_CRITICAL/EXIT_CRITICAL 中访问；
  * 串口输出用互斥量 g_uart_mutex 保护，避免多任务打印交错。
@@ -45,9 +46,10 @@
  *   'd' 立即读一次 DHT11 并打印        'a' 立即恢复七色循环
  *   'b' 蓝色亮(手动,5s后恢复)          'n' 切到信息页(姓名学号)
  *   'p' 切换 LCD 页面/底色(黑<->蓝)     'l' 打印一次光敏 ADC 值
+ *   's' 打印计步数与加速度变化量         'z' 计步数清零
  *   K1(PA0)=切换页面/底色   K2(PC13)=显示 FreeRTOS 信息页
  *
- * LCD：ILI9341 FSMC 16bit 并口；上电显示监控页(温度/湿度/运行时长/光敏)。
+ * LCD：ILI9341 FSMC 16bit 并口；上电显示监控页(温度/湿度/运行时长/光敏/计步)。
  *
  * 备份：原7个裸机示例=main_examples_backup.c；三任务基础版=main_freertos_basic_backup.c
 \*============================================================================*/
@@ -89,6 +91,12 @@ static volatile uint8_t g_dht_ok   = 0u;   /* 1=有有效数据 */
 /* 光敏/模拟量：PC1(ADC1_IN11) 12位原始值 0..4095，换算为百分比 */
 static volatile uint16_t g_light_adc = 0u;
 static volatile uint8_t  g_light_pct = 0u;
+
+/* MPU6050(GY-521) 计步：g_steps 为累计步数，晃一次 +1；
+   g_mpu_ok=1 表示已探测到模块；g_mpu_diff 为最近一次加速度变化量(调试用) */
+static volatile uint32_t g_steps    = 0u;
+static volatile uint8_t  g_mpu_ok   = 0u;
+static volatile uint16_t g_mpu_diff = 0u;
 
 /*==================== 全局共享状态（临界区保护） ====================*/
 #define LED_MODE_AUTO     0u          /* 七色循环 */
@@ -169,6 +177,182 @@ static uint16_t LIGHT_ADC_Read(void)
     ADC1->CR2 |= ADC_CR2_SWSTART;          /* 启动转换 */
     while (!(ADC1->SR & ADC_SR_EOC)) { }
     return (uint16_t)(ADC1->DR & (uint16_t)0x0FFF);
+}
+
+/*==================== MPU6050(GY-521) 软件 I2C + 晃动计步 ====================*/
+/* GPIO 模拟 I2C，不占用硬件 I2C 外设。支持自动探测 SCL/SDA 引脚组合，
+   模块接 PB6/PB7、PB10/PB11 或 PB8/PB9 都能自动找到（并兼容 AD0 两种地址）。
+   GY-521 模块自带 SCL/SDA 上拉，故 SDA 用开漏输出、SCL 用推挽输出。 */
+typedef struct {
+    GPIO_TypeDef *port;
+    uint16_t scl;
+    uint16_t sda;
+    uint32_t rcc;
+} I2C_Pins_t;
+
+/* 候选引脚均为空闲脚，避开 FSMC(PD/PE7~15/PB1)、USART1(PA9/PA10)、ADC(PC1)。
+   覆盖 I2C 标准接法与 JP4 扩展排针上常见的 A5/A7/E6/C4 等脚。 */
+static const I2C_Pins_t g_i2c_candidates[] = {
+    { GPIOB, GPIO_Pin_6,  GPIO_Pin_7,  RCC_APB2ENR_IOPBEN },  /* I2C1 默认 */
+    { GPIOB, GPIO_Pin_10, GPIO_Pin_11, RCC_APB2ENR_IOPBEN },  /* I2C2 默认 */
+    { GPIOB, GPIO_Pin_8,  GPIO_Pin_9,  RCC_APB2ENR_IOPBEN },  /* I2C1 重映射 */
+    { GPIOE, GPIO_Pin_5,  GPIO_Pin_6,  RCC_APB2ENR_IOPEEN },  /* JP4 的 E6(DHT11 DATA) */
+    { GPIOA, GPIO_Pin_5,  GPIO_Pin_7,  RCC_APB2ENR_IOPAEN },  /* JP4 的 A5/A7 */
+    { GPIOC, GPIO_Pin_4,  GPIO_Pin_5,  RCC_APB2ENR_IOPCEN }   /* JP4 的 C4 */
+};
+
+static I2C_Pins_t g_i2c_pins;
+static uint8_t    g_i2c_addr = 0xD0u;       /* (0x68 << 1)，AD0 接 GND */
+static uint8_t    g_i2c_pin_index = 0u;     /* 探测成功的引脚组编号 0..5 */
+
+#define SCL_H()     (g_i2c_pins.port->BSRR = (uint32_t)g_i2c_pins.scl)
+#define SCL_L()     (g_i2c_pins.port->BRR  = (uint32_t)g_i2c_pins.scl)
+#define SDA_H()     (g_i2c_pins.port->BSRR = (uint32_t)g_i2c_pins.sda)
+#define SDA_L()     (g_i2c_pins.port->BRR  = (uint32_t)g_i2c_pins.sda)
+#define SDA_READ()  ((g_i2c_pins.port->IDR & g_i2c_pins.sda) ? 1u : 0u)
+
+static void I2C_Delay(void)
+{
+    volatile uint16_t i;
+    for (i = 0u; i < 60u; i++) { }
+}
+
+/* 设置某个 GPIO 的 4 位模式位（CNF/MODE），不影响同一端口其它引脚 */
+static void I2C_SetPinMode(GPIO_TypeDef *port, uint16_t pin, uint8_t mode)
+{
+    uint32_t pos = 0u, tmp;
+    uint16_t p = pin;
+    while (p > 1u) { p >>= 1; pos++; }
+    if (pos < 8u)
+    {
+        tmp = port->CRL;
+        tmp &= ~((uint32_t)0x0Fu << (pos * 4u));
+        tmp |=  ((uint32_t)mode  << (pos * 4u));
+        port->CRL = tmp;
+    }
+    else
+    {
+        tmp = port->CRH;
+        tmp &= ~((uint32_t)0x0Fu << ((pos - 8u) * 4u));
+        tmp |=  ((uint32_t)mode  << ((pos - 8u) * 4u));
+        port->CRH = tmp;
+    }
+}
+
+static void I2C_Start(void)
+{
+    SDA_H(); SCL_H(); I2C_Delay();
+    SDA_L(); I2C_Delay();
+    SCL_L(); I2C_Delay();
+}
+
+static void I2C_Stop(void)
+{
+    SDA_L(); I2C_Delay();
+    SCL_H(); I2C_Delay();
+    SDA_H(); I2C_Delay();
+}
+
+static void I2C_SendByte(uint8_t b)
+{
+    uint8_t i;
+    for (i = 0u; i < 8u; i++)
+    {
+        if (b & 0x80u) { SDA_H(); } else { SDA_L(); }
+        b <<= 1;
+        I2C_Delay();
+        SCL_H(); I2C_Delay();
+        SCL_L(); I2C_Delay();
+    }
+    SDA_H(); I2C_Delay();          /* 释放 SDA，第9个时钟读 ACK（此处忽略） */
+    SCL_H(); I2C_Delay();
+    SCL_L(); I2C_Delay();
+}
+
+static uint8_t I2C_RecvByte(uint8_t ack)
+{
+    uint8_t i, b = 0u;
+    SDA_H();
+    for (i = 0u; i < 8u; i++)
+    {
+        b <<= 1;
+        SCL_H(); I2C_Delay();
+        if (SDA_READ()) { b |= 1u; }
+        SCL_L(); I2C_Delay();
+    }
+    if (ack) { SDA_L(); } else { SDA_H(); }
+    I2C_Delay();
+    SCL_H(); I2C_Delay();
+    SCL_L(); I2C_Delay();
+    SDA_H();
+    return b;
+}
+
+static uint8_t MPU_ReadReg(uint8_t reg)
+{
+    uint8_t v;
+    I2C_Start();
+    I2C_SendByte(g_i2c_addr);
+    I2C_SendByte(reg);
+    I2C_Start();                            /* 重复起始 */
+    I2C_SendByte((uint8_t)(g_i2c_addr | 1u));
+    v = I2C_RecvByte(0u);                  /* 最后一字节回 NACK */
+    I2C_Stop();
+    return v;
+}
+
+static void MPU_WriteReg(uint8_t reg, uint8_t val)
+{
+    I2C_Start();
+    I2C_SendByte(g_i2c_addr);
+    I2C_SendByte(reg);
+    I2C_SendByte(val);
+    I2C_Stop();
+}
+
+static void MPU_ReadAccel(int16_t *ax, int16_t *ay, int16_t *az)
+{
+    uint8_t i, buf[6];
+    I2C_Start();
+    I2C_SendByte(g_i2c_addr);
+    I2C_SendByte(0x3Bu);                   /* ACCEL_XOUT_H */
+    I2C_Start();
+    I2C_SendByte((uint8_t)(g_i2c_addr | 1u));
+    for (i = 0u; i < 6u; i++) { buf[i] = I2C_RecvByte((i == 5u) ? 0u : 1u); }
+    I2C_Stop();
+    *ax = (int16_t)(((uint16_t)buf[0] << 8) | buf[1]);
+    *ay = (int16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+    *az = (int16_t)(((uint16_t)buf[4] << 8) | buf[5]);
+}
+
+/* 探测模块：依次尝试 3 组引脚 x 2 种 I2C 地址，读 WHO_AM_I(0x75)=0x68 */
+static uint8_t MPU6050_ProbeAndInit(void)
+{
+    uint8_t pi, ai;
+    static const uint8_t addrs[2] = { 0xD0u, 0xD2u };  /* AD0=GND / AD0=VCC */
+
+    for (pi = 0u; pi < (uint8_t)(sizeof(g_i2c_candidates) / sizeof(g_i2c_candidates[0])); pi++)
+    {
+        g_i2c_pins = g_i2c_candidates[pi];
+        RCC->APB2ENR |= g_i2c_pins.rcc;
+        I2C_SetPinMode(g_i2c_pins.port, g_i2c_pins.scl, 0x3u);  /* 推挽输出 50MHz */
+        I2C_SetPinMode(g_i2c_pins.port, g_i2c_pins.sda, 0x7u);  /* 开漏输出 50MHz */
+        SCL_H(); SDA_H(); I2C_Delay();
+        for (ai = 0u; ai < 2u; ai++)
+        {
+            g_i2c_addr = addrs[ai];
+            if (MPU_ReadReg(0x75u) == 0x68u)
+            {
+                g_i2c_pin_index = pi;
+                MPU_WriteReg(0x6Bu, 0x00u);   /* PWR_MGMT_1: 唤醒 */
+                MPU_WriteReg(0x19u, 0x07u);   /* SMPLRT_DIV: 125Hz */
+                MPU_WriteReg(0x1Au, 0x06u);   /* CONFIG: DLPF */
+                MPU_WriteReg(0x1Cu, 0x00u);   /* ACCEL_CONFIG: ±2g (16384 LSB/g) */
+                return 1u;
+            }
+        }
+    }
+    return 0u;
 }
 
 /*==================== 串口底层 ====================*/
@@ -419,6 +603,74 @@ static void Task_LIGHT(void *arg)
     }
 }
 
+/*==================== 任务 8：MPU6050 晃动计步 ====================*/
+/* "晃一步走一步"：每 20ms 读三轴加速度，计算与上一次采样的矢量差(曼哈顿距离)。
+   差值超过 STEP_THRESH 记一步；记步后锁定，须回落到 STEP_RELEASE 以下才解锁，
+   再配合 250ms 最小间隔，保证晃一次只加一步，不重复计数。 */
+#define STEP_THRESH    2500
+#define STEP_RELEASE   1200
+#define STEP_MIN_MS    250u
+
+static void Task_MPU6050(void *arg)
+{
+    int16_t ax, ay, az;
+    int16_t lx = 0, ly = 0, lz = 0;
+    int32_t d;
+    uint32_t now, last_step = 0u;
+    uint8_t locked = 0u;
+    uint8_t ok;
+
+    (void)arg;
+    ok = MPU6050_ProbeAndInit();
+    taskENTER_CRITICAL();
+    g_mpu_ok = ok;
+    taskEXIT_CRITICAL();
+    if (ok)
+    {
+        xSemaphoreTake(g_uart_mutex, portMAX_DELAY);
+        UART_PutChar('['); UART_PutChar('M'); UART_PutChar('P'); UART_PutChar('U');
+        UART_PutChar('6'); UART_PutChar('0'); UART_PutChar('5'); UART_PutChar('0');
+        UART_PutChar(']'); UART_PutChar(' '); UART_PutChar('p'); UART_PutChar('i');
+        UART_PutChar('n'); UART_PutChar('-'); UART_PutChar('s'); UART_PutChar('e');
+        UART_PutChar('t'); UART_PutChar('=');
+        UART_PutNumber_Unsafe((uint32_t)(g_i2c_pin_index + 1u));
+        UART_PutChar(' '); UART_PutChar('S'); UART_PutChar('h'); UART_PutChar('a');
+        UART_PutChar('k'); UART_PutChar('e'); UART_PutChar(' '); UART_PutChar('-');
+        UART_PutChar('>'); UART_PutChar(' '); UART_PutChar('S'); UART_PutChar('T');
+        UART_PutChar('E'); UART_PutChar('P'); UART_PutChar('+'); UART_PutChar('1');
+        UART_PutChar('\r'); UART_PutChar('\n');
+        xSemaphoreGive(g_uart_mutex);
+    }
+    else { UART_Print("[MPU6050] Not found, check SCL/SDA wiring.\r\n"); }
+
+    while (1)
+    {
+        if (ok)
+        {
+            MPU_ReadAccel(&ax, &ay, &az);
+            d  = (int32_t)((ax > lx) ? (ax - lx) : (lx - ax));
+            d += (int32_t)((ay > ly) ? (ay - ly) : (ly - ay));
+            d += (int32_t)((az > lz) ? (az - lz) : (lz - az));
+            now = (uint32_t)xTaskGetTickCount();
+
+            taskENTER_CRITICAL();
+            g_mpu_diff = (uint16_t)((d > 65535) ? 65535 : d);
+            if ((d > STEP_THRESH) && (locked == 0u) &&
+                ((now - last_step) > STEP_MIN_MS))
+            {
+                g_steps++;
+                last_step = now;
+                locked = 1u;
+            }
+            taskEXIT_CRITICAL();
+
+            if (d < STEP_RELEASE) { locked = 0u; }  /* 回落静止才允许下一步 */
+            lx = ax; ly = ay; lz = az;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));   /* 50Hz 采样 */
+    }
+}
+
 /*==================== 任务 4：按键扫描 ====================*/
 static void Task_KEY(void *arg)
 {
@@ -538,6 +790,40 @@ static void Task_UART(void *arg)
                         xSemaphoreGive(g_uart_mutex);
                     }
                     break;
+                case 's':
+                case 'S':
+                    {
+                        uint32_t st;
+                        uint16_t df;
+                        uint8_t  mok;
+                        taskENTER_CRITICAL();
+                        st = g_steps; df = g_mpu_diff; mok = g_mpu_ok;
+                        taskEXIT_CRITICAL();
+                        xSemaphoreTake(g_uart_mutex, portMAX_DELAY);
+                        UART_PutChar('S'); UART_PutChar('T'); UART_PutChar('E'); UART_PutChar('P');
+                        UART_PutChar(' '); UART_PutChar('='); UART_PutChar(' ');
+                        UART_PutNumber_Unsafe(st);
+                        UART_PutChar(' '); UART_PutChar('(');
+                        UART_PutChar('d'); UART_PutChar('i'); UART_PutChar('f'); UART_PutChar('f');
+                        UART_PutChar('='); UART_PutNumber_Unsafe(df);
+                        UART_PutChar(','); UART_PutChar(' ');
+                        UART_PutChar('p'); UART_PutChar('i'); UART_PutChar('n');
+                        UART_PutChar('=');
+                        UART_PutNumber_Unsafe((uint32_t)(g_i2c_pin_index + 1u));
+                        UART_PutChar(','); UART_PutChar(' ');
+                        if (mok) { UART_PutChar('O'); UART_PutChar('K'); }
+                        else     { UART_PutChar('N'); UART_PutChar('O'); }
+                        UART_PutChar(')'); UART_PutChar('\r'); UART_PutChar('\n');
+                        xSemaphoreGive(g_uart_mutex);
+                    }
+                    break;
+                case 'z':
+                case 'Z':
+                    taskENTER_CRITICAL();
+                    g_steps = 0u;
+                    taskEXIT_CRITICAL();
+                    UART_Print("CMD: Step counter reset to 0\r\n");
+                    break;
                 default:
                     break;               /* 忽略其它字符 */
             }
@@ -589,9 +875,10 @@ static void LCD_DrawFrame(uint8_t page)
         LCD_ShowStr(8u, 72u,  "HUMI  :", fg, bg);
         LCD_ShowStr(8u, 98u,  "UPTIME:", fg, bg);
         LCD_ShowStr(8u, 124u, "LIGHT :", fg, bg);
-        LCD_DrawHLine(8u, 150u, 304u, fg);
-        LCD_ShowStr(8u, 166u, "FreeRTOS 7-TASK", fg, bg);
-        LCD_ShowStr(8u, 202u, "K1:PAGE  K2:INFO", LCD_COLOR_YELLOW, bg);
+        LCD_ShowStr(8u, 150u, "STEP  :", LCD_COLOR_YELLOW, bg);
+        LCD_DrawHLine(8u, 176u, 304u, fg);
+        LCD_ShowStr(8u, 186u, "FreeRTOS 8-TASK", fg, bg);
+        LCD_ShowStr(8u, 210u, "K1:PAGE  K2:INFO", LCD_COLOR_YELLOW, bg);
     }
     else
     {
@@ -607,7 +894,8 @@ static void LCD_DrawFrame(uint8_t page)
         LCD_ShowStr(8u, 112u, "ID: 249051191042", fg, bg);
         LCD_DrawHLine(8u, 140u, 304u, fg);
         LCD_ShowStr(8u, 156u, "UPTIME:", fg, bg);
-        LCD_ShowStr(8u, 202u, "K1: BACK TO MON.", LCD_COLOR_YELLOW, bg);
+        LCD_ShowStr(8u, 182u, "STEP  :", LCD_COLOR_YELLOW, bg);
+        LCD_ShowStr(8u, 210u, "K1: BACK TO MON.", LCD_COLOR_YELLOW, bg);
     }
 }
 
@@ -615,7 +903,7 @@ static void LCD_DrawFrame(uint8_t page)
 static void LCD_UpdateValues(uint8_t page, uint8_t dht_ok,
                              uint8_t ti, uint8_t tdec, uint8_t tneg,
                              uint8_t hi, uint8_t hdec,
-                             uint8_t lpct, uint32_t uptime)
+                             uint8_t lpct, uint32_t uptime, uint32_t steps)
 {
     uint16_t fg = LCD_Fg();
     uint16_t bg = LCD_Bg();
@@ -627,6 +915,7 @@ static void LCD_UpdateValues(uint8_t page, uint8_t dht_ok,
         LCD_FillRect(vx, 72u, 200u, 16u, bg);
         LCD_FillRect(vx, 98u, 200u, 16u, bg);
         LCD_FillRect(vx, 124u, 200u, 16u, bg);
+        LCD_FillRect(vx, 150u, 200u, 16u, bg);
 
         if (dht_ok)
         {
@@ -651,12 +940,17 @@ static void LCD_UpdateValues(uint8_t page, uint8_t dht_ok,
         LCD_ShowStr(vx + 64u, 98u, "s", fg, bg);
         LCD_ShowUInt(vx, 124u, lpct, fg, bg);
         LCD_ShowStr(vx + 48u, 124u, "%", fg, bg);
+        LCD_ShowUInt(vx, 150u, steps, LCD_COLOR_YELLOW, bg);
+        LCD_ShowStr(vx + 64u, 150u, "step", LCD_COLOR_YELLOW, bg);
     }
     else
     {
         LCD_FillRect(vx, 156u, 200u, 16u, bg);
+        LCD_FillRect(vx, 182u, 200u, 16u, bg);
         LCD_ShowUInt(vx, 156u, uptime, fg, bg);
         LCD_ShowStr(vx + 64u, 156u, "s", fg, bg);
+        LCD_ShowUInt(vx, 182u, steps, LCD_COLOR_YELLOW, bg);
+        LCD_ShowStr(vx + 64u, 182u, "step", LCD_COLOR_YELLOW, bg);
     }
 }
 
@@ -665,7 +959,7 @@ static void Task_LCD(void *arg)
 {
     uint8_t page, redraw, dht_ok;
     uint8_t ti, tdec, tneg, hi, hdec, lpct;
-    uint32_t uptime;
+    uint32_t uptime, steps;
 
     (void)arg;
     while (1)
@@ -678,12 +972,13 @@ static void Task_LCD(void *arg)
         ti = g_temp_int; tdec = g_temp_dec; tneg = g_temp_neg;
         hi = g_humi_int; hdec = g_humi_dec;
         lpct = g_light_pct;
+        steps = g_steps;
         taskEXIT_CRITICAL();
 
         uptime = (uint32_t)(xTaskGetTickCount() / configTICK_RATE_HZ);
 
         if (redraw) { LCD_DrawFrame(page); }
-        LCD_UpdateValues(page, dht_ok, ti, tdec, tneg, hi, hdec, lpct, uptime);
+        LCD_UpdateValues(page, dht_ok, ti, tdec, tneg, hi, hdec, lpct, uptime, steps);
 
         vTaskDelay(pdMS_TO_TICKS(500));   /* 2Hz 刷新，运行时长每秒变化一次 */
     }
@@ -762,13 +1057,14 @@ int main(void)
     g_uart_queue = xQueueCreate(16, sizeof(uint8_t));
     g_uart_mutex = xSemaphoreCreateMutex();
 
-    UART_Print("\r\n=== FreeRTOS 7-Task LCD Demo (STM32F103ZE) ===\r\n");
-    UART_Print("LCD P0:TEMP/HUMI/UPTIME/LIGHT  P1:FreeRTOS+NAME+ID\r\n");
+    UART_Print("\r\n=== FreeRTOS 8-Task LCD Demo (STM32F103ZE) ===\r\n");
+    UART_Print("LCD P0:TEMP/HUMI/UPTIME/LIGHT/STEP  P1:FreeRTOS+NAME+ID\r\n");
     UART_Print("CMD 1=RedLED 2=LEDOFF 3=BeepON 4=BeepOFF 5=BeepBlink d=DHT11 a=Auto\r\n");
     UART_Print("CMD b=BlueLED5s n=InfoPage p=SwitchPage/BG l=LightADC\r\n");
+    UART_Print("CMD s=PrintSteps z=ResetSteps (MPU6050: shake -> STEP+1)\r\n");
     UART_Print("KEY K1=Page/BG(black<->blue)  K2=InfoPage\r\n");
 
-    /* 创建七个任务（原有六项全部保留，新增光敏采集） */
+    /* 创建八个任务（原有七项全部保留，新增 MPU6050 计步） */
     xTaskCreate(Task_LED,   "LED",   128, NULL, 2, NULL);
     xTaskCreate(Task_BEEP,  "BEEP",  128, NULL, 2, NULL);
     xTaskCreate(Task_DHT11, "DHT11", 192, NULL, 2, NULL);
@@ -776,6 +1072,7 @@ int main(void)
     xTaskCreate(Task_UART,  "UART",  192, NULL, 3, NULL);
     xTaskCreate(Task_LCD,   "LCD",   192, NULL, 2, NULL);
     xTaskCreate(Task_LIGHT, "LIGHT", 128, NULL, 2, NULL);
+    xTaskCreate(Task_MPU6050, "MPU6050", 192, NULL, 2, NULL);
 
     vTaskStartScheduler();   /* 启动后不再返回 */
 
