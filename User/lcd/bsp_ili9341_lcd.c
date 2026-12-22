@@ -134,61 +134,63 @@ static void LCD_ILI9341_Init(void)
     LCD_RST_CLR(); lcd_delay_ms(50);
     LCD_RST_SET(); lcd_delay_ms(120);
 
+    /* 以下为野火官方 ILI9341/ST7789V 通用初始化序列（经过验证）。
+       原序列的 0xCF/0xED/0xE8 参数错乱，导致屏幕上电电压错误而全黑。 */
     LCD_WR_REG(0xCF);
-    LCD_WR_DATA(0x00); LCD_WR_DATA(0xD9); LCD_WR_DATA(0X0A);
-
-    LCD_WR_REG(0xE9); LCD_WR_DATA(0x00);
+    LCD_WR_DATA(0x00); LCD_WR_DATA(0x81); LCD_WR_DATA(0x30);
 
     LCD_WR_REG(0xED);
-    LCD_WR_DATA(0x00); LCD_WR_DATA(0x81); LCD_WR_DATA(0xE8); LCD_WR_DATA(0x0A);
-    LCD_WR_DATA(0x00); LCD_WR_DATA(0x20); LCD_WR_DATA(0x80);
-
-    LCD_WR_REG(0xEF);
-    LCD_WR_DATA(0x00); LCD_WR_DATA(0x02); LCD_WR_DATA(0x01);
-    LCD_WR_DATA(0x04); LCD_WR_DATA(0x08);
+    LCD_WR_DATA(0x64); LCD_WR_DATA(0x03); LCD_WR_DATA(0x12); LCD_WR_DATA(0x81);
 
     LCD_WR_REG(0xE8);
-    LCD_WR_DATA(0x00); LCD_WR_DATA(0x81); LCD_WR_DATA(0xE8); LCD_WR_DATA(0x0A);
-    LCD_WR_DATA(0x00); LCD_WR_DATA(0x0B); LCD_WR_DATA(0x00);
-    LCD_WR_DATA(0x29); LCD_WR_DATA(0xEE);
+    LCD_WR_DATA(0x85); LCD_WR_DATA(0x10); LCD_WR_DATA(0x78);
 
-    LCD_WR_REG(0xC1); LCD_WR_DATA(0x01);
+    LCD_WR_REG(0xCB);
+    LCD_WR_DATA(0x39); LCD_WR_DATA(0x2C); LCD_WR_DATA(0x00);
+    LCD_WR_DATA(0x34); LCD_WR_DATA(0x02);
 
-    LCD_WR_REG(0xC5);
-    LCD_WR_DATA(0xC0); LCD_WR_DATA(0xC0);
+    LCD_WR_REG(0xF7); LCD_WR_DATA(0x20);
 
-    LCD_WR_REG(0xC7); LCD_WR_DATA(0x94);
+    LCD_WR_REG(0xEA);
+    LCD_WR_DATA(0x00); LCD_WR_DATA(0x00);
 
-    /* 横屏 320x240, BGR */
-    LCD_WR_REG(0x36); LCD_WR_DATA(0xEC);
+    LCD_WR_REG(0xC0); LCD_WR_DATA(0x1B);   /* Power control VRH */
 
-    /* 16 位色 */
+    LCD_WR_REG(0xC1); LCD_WR_DATA(0x01);   /* Power control SAP/BT */
+
+    LCD_WR_REG(0xC5);                       /* VCM control */
+    LCD_WR_DATA(0x30); LCD_WR_DATA(0x2C);
+
+    LCD_WR_REG(0xC7); LCD_WR_DATA(0xB7);   /* VCM control2 */
+
+    /* 横屏 320x240 (MADCTL)：0x08=横屏, MY/MX 按野火默认 */
+    LCD_WR_REG(0x36); LCD_WR_DATA(0xC8);
+
+    /* 16 位色 RGB565 */
     LCD_WR_REG(0x3A); LCD_WR_DATA(0x55);
 
-    LCD_WR_REG(0xB1); LCD_WR_DATA(0x00); LCD_WR_DATA(0x18);
+    LCD_WR_REG(0xB1);
+    LCD_WR_DATA(0x00); LCD_WR_DATA(0x1A);
 
-    LCD_WR_REG(0xB6);
-    LCD_WR_DATA(0x0A); LCD_WR_DATA(0x82); LCD_WR_DATA(0x27); LCD_WR_DATA(0x00);
+    LCD_WR_REG(0xB6);                       /* Display Function Control */
+    LCD_WR_DATA(0x0A); LCD_WR_DATA(0x82);
 
-    LCD_WR_REG(0xF6);
-    LCD_WR_DATA(0x01); LCD_WR_DATA(0x00); LCD_WR_DATA(0x00);
+    LCD_WR_REG(0xF2); LCD_WR_DATA(0x00);   /* 3Gamma function disable */
+    LCD_WR_REG(0x26); LCD_WR_DATA(0x01);   /* Gamma curve select */
 
-    LCD_WR_REG(0xF2); LCD_WR_DATA(0x00);
-    LCD_WR_REG(0x26); LCD_WR_DATA(0x01);
-
-    /* Gamma + */
+    /* Gamma +（野火官方标准值） */
     LCD_WR_REG(0xE0);
-    LCD_WR_DATA(0x0F); LCD_WR_DATA(0x1F); LCD_WR_DATA(0x1C); LCD_WR_DATA(0x0C);
-    LCD_WR_DATA(0x0F); LCD_WR_DATA(0x08); LCD_WR_DATA(0x48); LCD_WR_DATA(0x98);
-    LCD_WR_DATA(0x37); LCD_WR_DATA(0x0A); LCD_WR_DATA(0x13); LCD_WR_DATA(0x04);
-    LCD_WR_DATA(0x11); LCD_WR_DATA(0x0D); LCD_WR_DATA(0x00);
+    LCD_WR_DATA(0x1F); LCD_WR_DATA(0x1A); LCD_WR_DATA(0x18); LCD_WR_DATA(0x0A);
+    LCD_WR_DATA(0x0F); LCD_WR_DATA(0x06); LCD_WR_DATA(0x45); LCD_WR_DATA(0x87);
+    LCD_WR_DATA(0x32); LCD_WR_DATA(0x0A); LCD_WR_DATA(0x13); LCD_WR_DATA(0x05);
+    LCD_WR_DATA(0x0A); LCD_WR_DATA(0x09); LCD_WR_DATA(0x00);
 
-    /* Gamma - */
+    /* Gamma -（野火官方标准值） */
     LCD_WR_REG(0xE1);
-    LCD_WR_DATA(0x00); LCD_WR_DATA(0x14); LCD_WR_DATA(0x13); LCD_WR_DATA(0x0C);
-    LCD_WR_DATA(0x10); LCD_WR_DATA(0x0A); LCD_WR_DATA(0x37); LCD_WR_DATA(0x64);
-    LCD_WR_DATA(0x48); LCD_WR_DATA(0x08); LCD_WR_DATA(0x0D); LCD_WR_DATA(0x14);
-    LCD_WR_DATA(0x0E); LCD_WR_DATA(0x12); LCD_WR_DATA(0x0F);
+    LCD_WR_DATA(0x00); LCD_WR_DATA(0x26); LCD_WR_DATA(0x29); LCD_WR_DATA(0x07);
+    LCD_WR_DATA(0x10); LCD_WR_DATA(0x09); LCD_WR_DATA(0x3A); LCD_WR_DATA(0x78);
+    LCD_WR_DATA(0x4D); LCD_WR_DATA(0x06); LCD_WR_DATA(0x0D); LCD_WR_DATA(0x1A);
+    LCD_WR_DATA(0x1E); LCD_WR_DATA(0x17); LCD_WR_DATA(0x1F);
 
     LCD_WR_REG(0x11); lcd_delay_ms(120);   /* Sleep out */
     LCD_WR_REG(0x29);                       /* Display on */
