@@ -81,7 +81,6 @@ static const uint8_t *g_name_fonts[15] = {
 static volatile uint8_t g_lcd_page     = LCD_PAGE_MONITOR;
 static volatile uint8_t g_lcd_bg       = 0u;   /* 0=黑底, 1=蓝底 */
 static volatile uint8_t g_lcd_redraw   = 1u;   /* 1=需要整页重绘 */
-static volatile uint8_t g_lcd_selftest = 0u;   /* 1=运行全屏彩条自检（排查屏幕/FSMC） */
 
 /* DHT11 最近一次有效数据（供 LCD 显示；无传感器时保持 0，显示 --） */
 static volatile uint8_t g_humi_int = 0u, g_humi_dec = 0u;
@@ -825,13 +824,6 @@ static void Task_UART(void *arg)
                     taskEXIT_CRITICAL();
                     UART_Print("CMD: Step counter reset to 0\r\n");
                     break;
-                case 'c':
-                case 'C':
-                    taskENTER_CRITICAL();
-                    g_lcd_selftest = 1u;      /* 触发 LCD 全屏彩条自检 */
-                    taskEXIT_CRITICAL();
-                    UART_Print("CMD: LCD self-test (red/green/blue/white 0.8s each)\r\n");
-                    break;
                 default:
                     break;               /* 忽略其它字符 */
             }
@@ -972,23 +964,6 @@ static void Task_LCD(void *arg)
     (void)arg;
     while (1)
     {
-        /* 全屏彩条自检：发 'c' 后连续显示红/绿/蓝/白，用于确认屏幕与 FSMC 是否正常 */
-        taskENTER_CRITICAL();
-        if (g_lcd_selftest)
-        {
-            g_lcd_selftest = 0u;
-            taskEXIT_CRITICAL();
-            LCD_Clear(LCD_COLOR_RED);   vTaskDelay(pdMS_TO_TICKS(800));
-            LCD_Clear(LCD_COLOR_GREEN); vTaskDelay(pdMS_TO_TICKS(800));
-            LCD_Clear(LCD_COLOR_BLUE);  vTaskDelay(pdMS_TO_TICKS(800));
-            LCD_Clear(LCD_COLOR_WHITE); vTaskDelay(pdMS_TO_TICKS(800));
-            taskENTER_CRITICAL();
-            g_lcd_redraw = 1u;          /* 自检结束恢复正常界面 */
-            taskEXIT_CRITICAL();
-            continue;
-        }
-        taskEXIT_CRITICAL();
-
         taskENTER_CRITICAL();
         page   = g_lcd_page;
         redraw = g_lcd_redraw;
@@ -1086,7 +1061,7 @@ int main(void)
     UART_Print("LCD P0:TEMP/HUMI/UPTIME/LIGHT/STEP  P1:FreeRTOS+NAME+ID\r\n");
     UART_Print("CMD 1=RedLED 2=LEDOFF 3=BeepON 4=BeepOFF 5=BeepBlink d=DHT11 a=Auto\r\n");
     UART_Print("CMD b=BlueLED5s n=InfoPage p=SwitchPage/BG l=LightADC\r\n");
-    UART_Print("CMD s=PrintSteps z=ResetSteps c=LCD selftest (MPU6050: shake -> STEP+1)\r\n");
+    UART_Print("CMD s=PrintSteps z=ResetSteps (MPU6050: shake -> STEP+1)\r\n");
     UART_Print("KEY K1=Page/BG(black<->blue)  K2=InfoPage\r\n");
 
     /* 创建八个任务（原有七项全部保留，新增 MPU6050 计步） */
