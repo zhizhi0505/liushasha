@@ -924,7 +924,7 @@ static void LCD_DrawFrame(uint8_t page)
         LCD_ShowStr(8u, 30u,  "  V10.5.1  DEMO", LCD_COLOR_YELLOW, bg);
         LCD_DrawHLine(8u, 52u, 304u, fg);
         LCD_ShowStr(8u, 62u,  "NAME:", fg, bg);
-        LCD_ShowString16(96u, 84u, namefonts, 3u, fg, bg);  /* 刘沙沙 */
+        LCD_ShowChineseString16(96u, 84u, namefonts, 3u, fg, bg);  /* 刘沙沙（中文专用解析，不镜像） */
         LCD_ShowStr(8u, 112u, "ID: 249051191042", fg, bg);
         LCD_DrawHLine(8u, 140u, 304u, fg);
         LCD_ShowStr(8u, 156u, "UPTIME:", fg, bg);

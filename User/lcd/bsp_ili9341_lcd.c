@@ -311,6 +311,40 @@ void LCD_ShowString16(uint16_t x, uint16_t y,
     }
 }
 
+/* 显示 16x16 中文点阵：字模为标准取模（行优先，每行2字节，高字节在前，bit15=最左列）。
+   LCD_ShowChar16 是 ASCII 的 LSB-first 格式，直接用于中文字库会水平镜像，故单独解析。 */
+void LCD_ShowChinese16(uint16_t x, uint16_t y, const uint8_t *font,
+                       uint16_t fg, uint16_t bg)
+{
+    uint8_t row, col;
+    uint8_t b0, b1;
+    uint8_t on;
+
+    LCD_SetWindow(x, y, (uint16_t)(x + 15u), (uint16_t)(y + 15u));
+    for (row = 0u; row < 16u; row++)
+    {
+        b0 = font[row * 2u];       /* 高字节：左半边 col0..col7，bit7=col0 */
+        b1 = font[row * 2u + 1u];  /* 低字节：右半边 col8..col15，bit7=col8 */
+        for (col = 0u; col < 16u; col++)
+        {
+            if (col < 8u) { on = (uint8_t)((b0 >> (7u - col)) & 0x01u); }
+            else          { on = (uint8_t)((b1 >> (15u - col)) & 0x01u); }
+            LCD_WR_DATA(on ? fg : bg);
+        }
+    }
+}
+
+void LCD_ShowChineseString16(uint16_t x, uint16_t y,
+                             const uint8_t *fonts[], uint16_t len,
+                             uint16_t fg, uint16_t bg)
+{
+    uint16_t i;
+    for (i = 0u; i < len; i++)
+    {
+        LCD_ShowChinese16((uint16_t)(x + i * 16u), y, fonts[i], fg, bg);
+    }
+}
+
 /* 直接显示 ASCII 字符串：自动查字库，超出字库范围的字符按空格处理 */
 void LCD_ShowStr(uint16_t x, uint16_t y, const char *s,
                  uint16_t fg, uint16_t bg)

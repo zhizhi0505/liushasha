@@ -54,6 +54,11 @@ void LCD_ShowString16(uint16_t x, uint16_t y,
                       const uint8_t *fonts[], uint16_t len,
                       uint16_t fg, uint16_t bg);
 
+/* 显示中文点阵字符串（标准取模 bit15=最左列，避免水平镜像） */
+void LCD_ShowChineseString16(uint16_t x, uint16_t y,
+                             const uint8_t *fonts[], uint16_t len,
+                             uint16_t fg, uint16_t bg);
+
 /* 直接显示 ASCII 字符串（自动查 g_ascii_font 字库，字符宽 16px） */
 void LCD_ShowStr(uint16_t x, uint16_t y, const char *s,
                  uint16_t fg, uint16_t bg);
