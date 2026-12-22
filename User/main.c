@@ -1086,16 +1086,27 @@ int main(void)
     LIGHT_ADC_Init();                   /* 光敏/模拟量采集 PC1(ADC1_IN11) */
     LCD_Init();                         /* 初始化 ILI9341 LCD（FSMC 16bit） */
 
-    /* 诊断：上电打印读到的屏幕驱动芯片 ID。ILI9341 应=0x9341(37697)。
-       若为 0 或 65535，说明 FSMC 读不到屏幕——排针接触不良或屏幕型号不符。 */
+    /* 诊断：上电探测屏幕型号。读取 6 组 ID 命令原始返回并打印。
+       ILI9341: 0xD3 -> ... 93 41;  NT35510(4.3寸): 0xDA/DB/DC 有 54/55/01。
+       若 6 组全是 0000 或 FFFF，说明 FSMC 读不到屏幕或屏幕未响应。 */
     {
-        uint16_t lcd_id = LCD_ReadID();
-        UART_PutString_Unsafe("[LCD] ID=0x");
-        UART_PutHex_Unsafe((uint16_t)(lcd_id >> 8));
-        UART_PutHex_Unsafe((uint16_t)(lcd_id & 0xFFu));
-        UART_PutString_Unsafe(" (");
-        UART_PutNumber_Unsafe(lcd_id);
-        UART_PutString_Unsafe(") expect 0x9341=37697\r\n");
+        uint16_t ids[24];
+        uint8_t ci, cj;
+        static const char *cmdname[6] = {"D3", "04", "00", "DA", "DB", "DC"};
+        LCD_ProbeIDs(ids);
+        for (ci = 0u; ci < 6u; ci++)
+        {
+            UART_PutString_Unsafe("[ID] ");
+            UART_PutString_Unsafe((char *)cmdname[ci]);
+            UART_PutString_Unsafe(": ");
+            for (cj = 0u; cj < 4u; cj++)
+            {
+                UART_PutHex_Unsafe((uint16_t)(ids[ci * 4u + cj] >> 8));
+                UART_PutHex_Unsafe((uint16_t)(ids[ci * 4u + cj] & 0xFFu));
+                UART_PutChar(' ');
+            }
+            UART_PutString_Unsafe("\r\n");
+        }
     }
 
     LED_RGB(0, 0, 0);

@@ -6,15 +6,15 @@
 #include "font_ascii.h"
 #include "stm32f10x_fsmc.h"
 
-/* 引脚宏 */
-#define LCD_CS_PORT   GPIOB
-#define LCD_CS_PIN    GPIO_Pin_1    /* FSMC_NE1 */
+/* 引脚宏（FSMC 固定映射，不可更改） */
+#define LCD_CS_PORT   GPIOD
+#define LCD_CS_PIN    GPIO_Pin_7    /* FSMC_NE1 */
 #define LCD_RS_PORT   GPIOD
 #define LCD_RS_PIN    GPIO_Pin_11   /* FSMC_A16 */
 #define LCD_RD_PORT   GPIOD
-#define LCD_RD_PIN    GPIO_Pin_7    /* FSMC_NOE */
+#define LCD_RD_PIN    GPIO_Pin_4    /* FSMC_NOE */
 #define LCD_WR_PORT   GPIOD
-#define LCD_WR_PIN    GPIO_Pin_4    /* FSMC_NWE */
+#define LCD_WR_PIN    GPIO_Pin_5    /* FSMC_NWE */
 #define LCD_RST_PORT  GPIOE
 #define LCD_RST_PIN   GPIO_Pin_1
 #define LCD_BL_PORT   GPIOD
@@ -57,8 +57,9 @@ static void LCD_GPIO_Config(void)
     g.GPIO_Pin = GPIO_Pin_8 | GPIO_Pin_9 | GPIO_Pin_10;
     GPIO_Init(GPIOD, &g);
 
-    /* FSMC 控制线 RD=PD7, WR=PD4, A16(RS)=PD11 */
-    g.GPIO_Pin = GPIO_Pin_7 | GPIO_Pin_4 | GPIO_Pin_11;
+    /* FSMC 控制线：NE1(CS)=PD7, NOE(RD)=PD4, NWE(WR)=PD5, A16(RS)=PD11
+       注意：PD5(NWE) 是写信号，必须配成复用推挽，否则屏幕收不到命令全黑 */
+    g.GPIO_Pin = GPIO_Pin_7 | GPIO_Pin_4 | GPIO_Pin_5 | GPIO_Pin_11;
     GPIO_Init(GPIOD, &g);
 
     /* FSMC 数据线 D4-D12: PE7..PE15 */
@@ -67,9 +68,8 @@ static void LCD_GPIO_Config(void)
                  GPIO_Pin_15;
     GPIO_Init(GPIOE, &g);
 
-    /* FSMC NE1(CS)=PB1 */
-    g.GPIO_Pin = GPIO_Pin_1;
-    GPIO_Init(GPIOB, &g);
+    /* CS=PD7 已在上面 FSMC 控制线中配置为复用推挽（FSMC_NE1），
+       不再使用 PB1（PB1 并非 FSMC 引脚，之前的配置无效）。 */
 
     /* 普通 GPIO：RST=PE1, BL=PD12 推挽输出 */
     g.GPIO_Pin = GPIO_Pin_1;
@@ -221,6 +221,25 @@ uint16_t LCD_ReadID(void)
     a = FSMC_LCD_DATA_ADDR;     /* 0x93 */
     b = FSMC_LCD_DATA_ADDR;     /* 0x41 */
     return (uint16_t)((a << 8) | b);
+}
+
+/* 诊断：读取多种 LCD 驱动芯片的 ID 命令原始返回，用于识别屏幕型号。
+   buf 至少 24 个 uint16_t；每 4 个依次为一条命令的第 1~4 个返回值。
+   命令顺序: 0xD3(ILI9341/9488), 0x04(ST7789/7735), 0x00(ILI9325),
+             0xDA/0xDB/0xDC(NT35510, 4.3寸电容屏)。 */
+void LCD_ProbeIDs(uint16_t *buf)
+{
+    static const uint8_t cmds[6] = {0xD3u, 0x04u, 0x00u, 0xDAu, 0xDBu, 0xDCu};
+    uint8_t c, i;
+    for (c = 0u; c < 6u; c++)
+    {
+        LCD_WR_REG(cmds[c]);
+        (void)FSMC_LCD_DATA_ADDR;                 /* dummy read */
+        for (i = 0u; i < 4u; i++)
+        {
+            buf[(uint16_t)c * 4u + i] = FSMC_LCD_DATA_ADDR;
+        }
+    }
 }
 
 /* 设置GRAM地址窗口 */

@@ -40,6 +40,7 @@
 
 void LCD_Init(void);
 uint16_t LCD_ReadID(void);   /* 读驱动芯片ID: ILI9341应返回0x9341, 用于诊断 */
+void LCD_ProbeIDs(uint16_t *buf); /* 探测多种芯片ID命令原始返回, 识别屏幕型号 */
 void LCD_Clear(uint16_t color);
 void LCD_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color);
 void LCD_SetBacklight(uint8_t on);
